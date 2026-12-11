@@ -44,6 +44,8 @@ pub struct LoadedModelInfo {
     pub engine: EngineId,
     pub kind: EngineKind,
     pub info: ModelInfo,
+    /// The model answers llama-server's HTTP API itself (`EngineManager::serve`).
+    pub serves: bool,
 }
 
 /// The HTTP upstream of a supervised engine. Empty until 2b adds the supervised kind.

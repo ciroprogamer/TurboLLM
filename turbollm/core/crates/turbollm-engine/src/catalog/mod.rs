@@ -213,7 +213,7 @@ pub(crate) mod tests {
                     name: "llama.cpp (CPU)".to_owned(),
                     kind: EngineKind::LlamaCpp,
                     formats: vec![ModelFormat::Gguf],
-                    backends: vec![Backend::Cpu],
+                    backends: vec![Backend::Cpu, Backend::Gpu],
                 },
                 Availability::Available,
             ),

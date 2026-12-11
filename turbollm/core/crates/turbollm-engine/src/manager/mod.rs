@@ -20,6 +20,7 @@ use crate::engine::LoadedModel;
 use crate::error::EngineError;
 use crate::ids::{EngineKind, ModelRef};
 use crate::request::{GenerateRequest, LoadTarget};
+use crate::serve::{CancelFlag, ServeRequest, ServedResponse, ServedSocket};
 
 pub use claim::LoadClaim;
 pub use gate::{GatePermit, GenerationGate, OccupancyListener};
@@ -184,6 +185,36 @@ impl EngineManager {
         let gate = self.resident_gate()?;
         let permit = gate.acquire().await?;
         self.start_generation(&gate, req, permit)
+    }
+
+    /// One request for the resident model's own server (llama-server's API on the in-app
+    /// llama.cpp engine), outside the gate: that server schedules its own slots. An unload cancels
+    /// the requests still running and frees their responses before it frees the model.
+    pub async fn serve(
+        &self,
+        request: ServeRequest,
+        cancel: CancelFlag,
+    ) -> Result<ServedResponse, EngineError> {
+        self.refuse_when_closed()?;
+        let answer = {
+            let resident = self.resident();
+            let held = resident
+                .as_ref()
+                .ok_or_else(|| EngineError::ModelNotLoaded(MODEL_NOT_LOADED.to_owned()))?;
+            held.model.serve(request, cancel)?
+        };
+        answer.await
+    }
+
+    /// A WebSocket session with the loaded model's own server (llama-server's `/v1/realtime`): its
+    /// handler runs on a thread of its own until the session ends, and an unload ends it first.
+    pub fn open_socket(&self, request: ServeRequest) -> Result<Box<dyn ServedSocket>, EngineError> {
+        self.refuse_when_closed()?;
+        let resident = self.resident();
+        let held = resident
+            .as_ref()
+            .ok_or_else(|| EngineError::ModelNotLoaded(MODEL_NOT_LOADED.to_owned()))?;
+        held.model.open_socket(request)
     }
 
     /// Waits for the predecessor to be `Closed`, unloads, then refuses everything with `Closed`; a
@@ -429,6 +460,7 @@ fn loaded_model_info(
         engine: target.engine.clone(),
         kind,
         info: model.info().clone(),
+        serves: model.serves(),
     }
 }
 

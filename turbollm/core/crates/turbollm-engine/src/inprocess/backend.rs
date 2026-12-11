@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use turbollm_platform::HostFacts;
 
 use crate::descriptor::{EngineDescriptor, ModelInfo};
@@ -5,6 +7,7 @@ use crate::engine::{AbortHook, AbortSignal, LoadControl, StallPolicy};
 use crate::error::EngineError;
 use crate::inprocess::sink::EventSink;
 use crate::request::{GenerateRequest, LoadSpec};
+use crate::serve::ModelServer;
 
 /// A native library the core drives in-process, one engine thread per open model.
 pub trait NativeBackend: Send + Sync + 'static {
@@ -14,6 +17,11 @@ pub trait NativeBackend: Send + Sync + 'static {
     fn stall_policy(&self) -> StallPolicy;
     /// "turbollm-llama" | "turbollm-litert"
     fn thread_name(&self) -> &'static str;
+    /// llama-server's `--version` and `--help` text when the backend runs llama-server's own engine:
+    /// the options a load's `llama.args` take. Blocking: may open the native library. None by default.
+    fn server_usage(&self) -> Option<String> {
+        None
+    }
     /// Blocking; runs on the model's engine thread.
     fn open(
         &self,
@@ -33,6 +41,11 @@ pub trait NativeModel: Send + 'static {
     ) -> Result<(), EngineError>;
     /// Thread-safe, never blocks on the engine thread: stops a running prefill or decode.
     fn abort_hook(&self) -> AbortHook;
+    /// The model's own HTTP server, when it has one; asked once, on the engine thread, after the
+    /// open. Its requests run on any thread, outside the engine thread's queue.
+    fn server(&self) -> Option<Arc<dyn ModelServer>> {
+        None
+    }
     /// On the engine thread.
     fn close(self);
 }

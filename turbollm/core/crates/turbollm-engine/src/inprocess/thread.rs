@@ -13,6 +13,7 @@ use crate::inprocess::backend::{NativeBackend, NativeModel};
 use crate::inprocess::sink::EventSink;
 use crate::manager::GatePermit;
 use crate::request::{GenerateRequest, LoadSpec};
+use crate::serve::ModelServer;
 
 const JOINER_THREAD_NAME: &str = "turbollm-join";
 const THREAD_NOT_STARTED: &str = "The engine thread could not be started: ";
@@ -37,6 +38,7 @@ pub(crate) enum Command {
 pub(crate) struct Opened {
     pub(crate) info: ModelInfo,
     pub(crate) abort_hook: AbortHook,
+    pub(crate) server: Option<Arc<dyn ModelServer>>,
 }
 
 pub(crate) type OpenReply = oneshot::Sender<Result<Opened, EngineError>>;
@@ -89,7 +91,12 @@ fn open_model<B: NativeBackend>(
     match open_catching_panics(backend, spec, ctl) {
         Ok((model, info)) => {
             let abort_hook = model.abort_hook();
-            let _ = opened.send(Ok(Opened { info, abort_hook }));
+            let server = model.server();
+            let _ = opened.send(Ok(Opened {
+                info,
+                abort_hook,
+                server,
+            }));
             Some(model)
         }
         Err(error) => {

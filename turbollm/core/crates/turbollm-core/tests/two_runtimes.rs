@@ -184,6 +184,7 @@ fn target(path: &Path, format: ModelFormat, engine: &str) -> LoadTarget {
         context_size: Some(CONTEXT_SIZE),
         threads: None,
         backend: Backend::Cpu,
+        llama: Default::default(),
     }
 }
 

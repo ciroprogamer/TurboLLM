@@ -20,7 +20,7 @@ impl CatalogEntry {
                 name: "llama.cpp (CPU)".to_owned(),
                 kind: EngineKind::LlamaCpp,
                 formats: vec![ModelFormat::Gguf],
-                backends: vec![Backend::Cpu],
+                backends: vec![Backend::Cpu, Backend::Gpu],
             },
             per_platform: android_in_process(),
             engine,
@@ -60,7 +60,7 @@ mod tests {
     use turbollm_platform::Os;
 
     #[test]
-    fn llama_cpp_cpu_reads_gguf_on_the_cpu() {
+    fn llama_cpp_cpu_reads_gguf_on_the_cpu_or_the_gpu() {
         let entry = CatalogEntry::llama_cpp_cpu(engine_probing(passing()));
         assert_eq!(
             entry.descriptor,
@@ -69,7 +69,7 @@ mod tests {
                 name: "llama.cpp (CPU)".to_owned(),
                 kind: EngineKind::LlamaCpp,
                 formats: vec![ModelFormat::Gguf],
-                backends: vec![Backend::Cpu],
+                backends: vec![Backend::Cpu, Backend::Gpu],
             }
         );
     }

@@ -105,8 +105,10 @@ impl EngineManager {
             path: target.path.clone(),
             context_size: target.context_size,
             threads: target.threads.unwrap_or_else(default_thread_count),
+            requested_threads: target.threads,
             backend: target.backend,
             cache_dir: self.shared.cache_dir.clone(),
+            llama: target.llama.clone(),
         }
     }
 

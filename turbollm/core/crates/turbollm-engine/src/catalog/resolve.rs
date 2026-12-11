@@ -178,8 +178,10 @@ mod tests {
             path: PathBuf::from("model.gguf"),
             context_size: None,
             threads: 4,
+            requested_threads: None,
             backend: Backend::Cpu,
             cache_dir: PathBuf::from("cache"),
+            llama: Default::default(),
         }
     }
 

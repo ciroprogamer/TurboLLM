@@ -18,6 +18,7 @@ use crate::engine::{
 use crate::error::EngineError;
 use crate::manager::GatePermit;
 use crate::request::{GenerateRequest, LoadSpec};
+use crate::serve::{CancelFlag, ModelServer, ServeRequest, ServedResponse, ServedSocket};
 
 pub use backend::{NativeBackend, NativeModel};
 pub use sink::{EventSink, SinkClosed};
@@ -49,6 +50,10 @@ impl<B: NativeBackend> Engine for InProcess<B> {
         self.backend.stall_policy()
     }
 
+    fn server_usage(&self) -> Option<String> {
+        self.backend.server_usage()
+    }
+
     /// Starts the model's engine thread at once; the future resolves when the open finished.
     /// Dropping the future before then makes the thread free whatever it opened.
     fn load(
@@ -72,6 +77,7 @@ impl<B: NativeBackend> Engine for InProcess<B> {
             let model: Box<dyn LoadedModel> = Box::new(InProcessModel {
                 info: opened.info,
                 abort_hook: opened.abort_hook,
+                server: opened.server,
                 commands,
                 engine_thread: Some(engine_thread),
             });
@@ -89,6 +95,7 @@ fn engine_thread_stopped() -> EngineError {
 struct InProcessModel {
     info: ModelInfo,
     abort_hook: AbortHook,
+    server: Option<Arc<dyn ModelServer>>,
     commands: mpsc::Sender<thread::Command>,
     engine_thread: Option<JoinHandle<()>>,
 }
@@ -100,6 +107,10 @@ impl LoadedModel for InProcessModel {
 
     fn slots(&self) -> u32 {
         1
+    }
+
+    fn serves(&self) -> bool {
+        self.server.is_some()
     }
 
     fn generate(
@@ -121,6 +132,28 @@ impl LoadedModel for InProcessModel {
             .send(generate)
             .map_err(|_| EngineError::queued_request_unloaded())?;
         Ok(stream)
+    }
+
+    fn serve(
+        &self,
+        request: ServeRequest,
+        cancel: CancelFlag,
+    ) -> Result<BoxFuture<Result<ServedResponse, EngineError>>, EngineError> {
+        match &self.server {
+            Some(server) => server.serve(request, cancel),
+            None => Err(EngineError::EngineFailure(
+                crate::engine::NOT_SERVED.to_owned(),
+            )),
+        }
+    }
+
+    fn open_socket(&self, request: ServeRequest) -> Result<Box<dyn ServedSocket>, EngineError> {
+        match &self.server {
+            Some(server) => server.open_socket(request),
+            None => Err(EngineError::EngineFailure(
+                crate::engine::NOT_SERVED.to_owned(),
+            )),
+        }
     }
 
     fn close(mut self: Box<Self>) -> BoxFuture<()> {
@@ -179,8 +212,10 @@ mod tests {
             path: PathBuf::from("model.gguf"),
             context_size: None,
             threads: 4,
+            requested_threads: None,
             backend: Backend::Cpu,
             cache_dir: PathBuf::from("cache"),
+            llama: Default::default(),
         }
     }
 

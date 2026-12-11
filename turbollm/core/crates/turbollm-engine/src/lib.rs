@@ -11,6 +11,7 @@ mod ids;
 mod inprocess;
 mod manager;
 mod request;
+mod serve;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -19,7 +20,8 @@ pub use descriptor::{
     Availability, Backend, EngineDescriptor, HttpUpstream, LoadedModelInfo, ModelInfo,
 };
 pub use engine::{
-    AbortHook, AbortSignal, BoxFuture, Engine, EventStream, LoadControl, LoadedModel, StallPolicy,
+    AbortHook, AbortSignal, BoxFuture, Engine, EventStream, LoadControl, LoadedModel, NOT_SERVED,
+    StallPolicy,
 };
 pub use error::{EngineError, InvalidReason, MODEL_UNLOADED, REPLY_CANCELLED};
 pub use event::{EngineEvent, FinishReason};
@@ -31,5 +33,10 @@ pub use manager::{
     ProgressListener, Snapshot, StallWatch,
 };
 pub use request::{
-    ChatMessage, GenerateRequest, GenerationParams, LoadSpec, LoadTarget, MessageContent, Role,
+    ChatMessage, FlashAttention, GenerateRequest, GenerationParams, KvAllocation, KvCacheType,
+    LlamaGpuApi, LlamaMode, LlamaSettings, LoadSpec, LoadTarget, MessageContent, Role,
+};
+pub use serve::{
+    CancelFlag, ModelServer, ResponseChunks, ServeRequest, ServedBody, ServedResponse,
+    ServedSocket, SocketMessage, UploadedFile,
 };

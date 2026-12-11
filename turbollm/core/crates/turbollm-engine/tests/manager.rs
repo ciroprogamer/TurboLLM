@@ -167,6 +167,7 @@ fn target_in(root: &Path, id: &str, engine: &str) -> LoadTarget {
         context_size: None,
         threads: None,
         backend: Backend::Auto,
+        llama: Default::default(),
     }
 }
 
@@ -419,6 +420,7 @@ async fn a_load_publishes_loading_then_ready_with_the_loaded_model() {
         engine: EngineId::new(EngineId::LLAMA_CPP_CPU),
         kind: EngineKind::LlamaCpp,
         info: scripted_info(),
+        serves: false,
     };
     assert_eq!(loaded, expected);
     let ready = EngineState::Ready {
@@ -923,8 +925,10 @@ async fn each_load_is_recorded_with_its_spec_and_reports_the_scripted_model_info
         path: target.path,
         context_size: Some(1024),
         threads: 2,
+        requested_threads: Some(2),
         backend: Backend::Gpu,
         cache_dir: f.dir.path().join("cache"),
+        llama: Default::default(),
     };
     assert_eq!(f.record().opened_specs(), [spec]);
 }

@@ -790,6 +790,7 @@ mod tests {
             context_size: None,
             threads: None,
             backend: Backend::Auto,
+            llama: Default::default(),
         }
     }
 

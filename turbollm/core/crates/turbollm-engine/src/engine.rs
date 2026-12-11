@@ -11,11 +11,15 @@ use crate::error::EngineError;
 use crate::event::EngineEvent;
 use crate::manager::GatePermit;
 use crate::request::{GenerateRequest, LoadSpec};
+use crate::serve::{CancelFlag, ServeRequest, ServedResponse, ServedSocket};
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub type EventStream =
     Pin<Box<dyn Stream<Item = Result<EngineEvent, EngineError>> + Send + 'static>>;
 pub type AbortHook = Arc<dyn Fn() + Send + Sync>;
+
+/// What a request for a model's own server reads when the loaded model has none.
+pub const NOT_SERVED: &str = "The loaded model's engine does not serve this API.";
 
 /// One kind of engine the manager can load models with, whichever way it runs them.
 pub trait Engine: Send + Sync + 'static {
@@ -28,6 +32,12 @@ pub trait Engine: Send + Sync + 'static {
         spec: LoadSpec,
         ctl: LoadControl,
     ) -> BoxFuture<Result<Box<dyn LoadedModel>, EngineError>>;
+    /// llama-server's `--version` and `--help` text when the engine runs llama-server's own engine:
+    /// the options a load's `llama.args` take, for a client to read as it reads llama-server's.
+    /// Blocking: may open the engine's native library. None for every other engine.
+    fn server_usage(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A model an engine holds open until `close`.
@@ -44,6 +54,28 @@ pub trait LoadedModel: Send + Sync {
     /// Supervised kind (2b) only.
     fn upstream(&self) -> Option<HttpUpstream> {
         None
+    }
+    /// True when `serve` answers: the model runs a server of its own (the in-app llama.cpp engine
+    /// runs llama-server's engine).
+    fn serves(&self) -> bool {
+        false
+    }
+    /// A model that answers HTTP requests itself (the in-app llama.cpp engine runs llama-server's
+    /// engine): registers the request at once and returns the future of its answer. A model
+    /// without a server of its own refuses.
+    fn serve(
+        &self,
+        request: ServeRequest,
+        cancel: CancelFlag,
+    ) -> Result<BoxFuture<Result<ServedResponse, EngineError>>, EngineError> {
+        let _ = (request, cancel);
+        Err(EngineError::EngineFailure(NOT_SERVED.to_owned()))
+    }
+    /// A WebSocket session with the model's own server (llama-server's `/v1/realtime`). A model
+    /// without a server of its own refuses.
+    fn open_socket(&self, request: ServeRequest) -> Result<Box<dyn ServedSocket>, EngineError> {
+        let _ = request;
+        Err(EngineError::EngineFailure(NOT_SERVED.to_owned()))
     }
     /// Frees native state; resolves once it is gone.
     fn close(self: Box<Self>) -> BoxFuture<()>;

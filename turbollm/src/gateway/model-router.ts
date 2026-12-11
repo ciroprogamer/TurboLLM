@@ -7,9 +7,10 @@ import { Manager, type StartOpts } from '../engines/manager'
 import type { ConfigStore, Engine, LastLoaded } from '../config/config'
 import type { Registry } from '../engines/registry'
 import type { Scanner, ModelEntry } from '../models/scanner'
+import { draftLoadRefusal } from '../models/scanner'
 import type { ComfyGuard } from '../engines/comfy-guard'
 import { placeOnFreeVram, type LoadProfile } from '../models/profile'
-import { EMBEDDINGS_UNAVAILABLE, engineHoldsOneModel, engineWithholdsEmbeddings, manualLoadRefusal, modelIncompatibility, refusedOnEveryEngine, type Incompatibility } from '../engines/compat'
+import { EMBEDDINGS_UNAVAILABLE, engineHoldsOneModel, engineWithholdsEmbeddings, manualLoadRefusal, modelIncompatibility, refusedOnEveryEngine, requestKind, type Incompatibility } from '../engines/compat'
 import { engineForModel } from '../engines/registry'
 import { buildStartOpts, gpuBlockUserSet } from '../engines/start-opts'
 import { getSysInfo, type SysInfo } from '../sysinfo/sysinfo'
@@ -57,6 +58,8 @@ export type RouteResult =
        *  engine it was loaded on, whatever the primary runs. The gateway shapes the outbound request (model alias or path,
        *  token-limit key) and labels the reply from these; absent (the primary, remote) it reads the primary, as before. */
       engineKind?: string
+      /** The kind whose request rules apply to that slot's engine (compat.ts requestKind); set with engineKind. */
+      requestKind?: string
       modelPath?: string
       modelName?: string
       /** The pool slot's own Manager when `target` is an extra pool slot; absent for the primary (and remote), which
@@ -674,7 +677,7 @@ export class ModelRouter {
 
     const engine = engineForModel(this.registry, entry)
     if (!engine) return { status: 503, message: 'No active engine. Set one up in TurboLLM.' }
-    if (entry.embedding && engineWithholdsEmbeddings(engine.kind)) return NO_EMBEDDINGS_ON_ONE_MODEL_ENGINE
+    if (entry.embedding && engineWithholdsEmbeddings(requestKind(engine))) return NO_EMBEDDINGS_ON_ONE_MODEL_ENGINE
     const inc = this.loadRefusal(engine, entry, explicit?.manual)
     // Stays so until the owner installs or selects an engine that runs it, or shows every engine's models; a retry only
     // delays the message. Anything but a Laya model is refused only by an automatic load with that setting off, which
@@ -684,6 +687,7 @@ export class ModelRouter {
       return { status: 503, message, permanent: true }
     }
 
+    if (entry.draft) return { status: 503, message: draftLoadRefusal(entry.name, entry.draft), permanent: true }
     let opts = this.buildOpts(entry, engine, overrides)
     if (!opts) return { status: 503, message: 'Model is incomplete or unreadable.' }
 
@@ -945,7 +949,10 @@ export class ModelRouter {
   private served(manager: Manager, target: string): Extract<RouteResult, { target: string }> {
     const opts = manager.currentOpts()
     return opts
-      ? { target, manager, engineKind: opts.engine.kind, modelPath: opts.modelPath, modelName: opts.model.name }
+      ? {
+          target, manager, engineKind: opts.engine.kind, requestKind: requestKind(opts.engine), modelPath: opts.modelPath,
+          modelName: opts.model.name,
+        }
       : { target, manager }
   }
 
@@ -1168,7 +1175,8 @@ export class ModelRouter {
    *  manual Load and the boot resume, so a Jev model's launch flags and a pinned port reach
    *  auto-swap loads too. doLoad has already checked compatibility (a manual load's only for a Laya model). */
   private buildOpts(entry: ModelEntry, engine: Engine, overrides?: Partial<LoadProfile>, sys: SysInfo = this.sysInfo()): StartOpts | null {
-    if (entry.incomplete || entry.parseError) return null
+    // A speculative-decoding draft never loads on its own (engine-lifecycle.ts draftLoadRefusal).
+    if (entry.incomplete || entry.parseError || entry.draft) return null
     return buildStartOpts({
       entry, engine, cfg: this.store.snapshot(), sys, overrides, trigger: 'gateway_switch',
     })

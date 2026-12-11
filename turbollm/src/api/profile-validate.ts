@@ -69,6 +69,35 @@ export function validateLoadProfileFields(p: unknown, opts: { requireCtx: boolea
     }
   }
 
+  if (prof.inAppLlama !== undefined) {
+    const l = prof.inAppLlama as Record<string, unknown>
+    if (!l || typeof l !== 'object' || Array.isArray(l)) return 'inAppLlama must be a JSON object.'
+    if (l.mode !== undefined && !['auto', 'cpu', 'hybrid', 'gpu'].includes(l.mode as string)) {
+      return 'inAppLlama.mode must be auto, cpu, hybrid, or gpu.'
+    }
+    if (l.gpuApi !== undefined && !['auto', 'opencl', 'vulkan'].includes(l.gpuApi as string)) {
+      return 'inAppLlama.gpuApi must be auto, opencl, or vulkan.'
+    }
+    if (l.gpuLayers !== undefined && (!Number.isInteger(l.gpuLayers) || (l.gpuLayers as number) < 0)) {
+      return 'inAppLlama.gpuLayers must be an integer ≥ 0.'
+    }
+    if (l.kvMemory !== undefined && !['default', 'grow', 'full'].includes(l.kvMemory as string)) {
+      return 'inAppLlama.kvMemory must be default, grow, or full.'
+    }
+    for (const key of ['kvTypeK', 'kvTypeV'] as const) {
+      if (l[key] !== undefined && !['f16', 'q8_0', 'q4_0'].includes(l[key] as string)) {
+        return `inAppLlama.${key} must be f16, q8_0, or q4_0.`
+      }
+    }
+    if (l.flashAttn !== undefined && !['auto', 'on', 'off'].includes(l.flashAttn as string)) {
+      return 'inAppLlama.flashAttn must be auto, on, or off.'
+    }
+    if (l.batchSize !== undefined && (!Number.isInteger(l.batchSize) || (l.batchSize as number) < 0)) {
+      return 'inAppLlama.batchSize must be an integer ≥ 0.'
+    }
+    if (l.repack !== undefined && typeof l.repack !== 'boolean') return 'inAppLlama.repack must be a boolean.'
+  }
+
   if (prof.nCpuMoe !== undefined) {
     const n = prof.nCpuMoe
     if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {

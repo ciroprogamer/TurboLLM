@@ -27,8 +27,9 @@ function textEngine(t: TestContext): Array<Record<string, unknown>> {
   return sent
 }
 
-/** The routes over a loaded model 'm' served locally by `engineKind`, with a Turbo Link host that serves HOST.modelKey. */
-function routes(t: TestContext, engineKind: string) {
+/** The routes over a loaded model 'm' served locally by `engineKind` (an SDK row with `sdkEngine`, when given), with a
+ *  Turbo Link host that serves HOST.modelKey. */
+function routes(t: TestContext, engineKind: string, sdkEngine?: { id: string; kind: string }) {
   const dir = tmpDir('tllm-chat-sdk-tools-')
   const store = new ConversationStore(dir)
   const cfg = {
@@ -42,7 +43,7 @@ function routes(t: TestContext, engineKind: string) {
     db: store,
     store: { snapshot: () => cfg, read: () => cfg, update: (fn: (c: never) => void) => fn(cfg as never), dir: () => dir },
     scanner: { list: () => ({ models: [], scanning: false, lastScanAt: '' }), get: () => undefined },
-    registry: { active: () => ({ kind: engineKind, id: engineKind, capabilities: {} }) },
+    registry: { active: () => ({ kind: engineKind, id: engineKind, capabilities: {}, ...(sdkEngine ? { sdkEngine } : {}) }) },
     remoteCatalog: {
       modelOn: (linkId: string, key: string) => (linkId === HOST.linkId && key === HOST.modelKey
         ? { key, name: 'Qwen3 35B', quant: 'Q4_K_M', nativeCtx: 262144, vision: false, loaded: true }
@@ -106,9 +107,9 @@ test('a turn sent to a Turbo Link host from a machine on the SDK engine keeps it
 // Vision on the SDK engine (plan D-11, Revision 2 G-2): it reads no images in this version, so a new image is refused
 // before anything is stored or sent, and an image stored under another engine goes to it as a text placeholder.
 const IMAGE = 'data:image/png;base64,AAAA'
-// QA F-4: the in-app llama.cpp (CPU) row and the server row are both "llama.cpp", so the reply names the one that reads
+// QA F-4: the in-app llama.cpp (CPU) row and the server row are both "llama.cpp", so the reply names the in-app one that reads
 // images by the label the Engines screen shows.
-const VISION_UNAVAILABLE = 'The in-app engine can\'t read images in this version. Switch to llama.cpp server (CPU) in Engines to use images.'
+const VISION_UNAVAILABLE = 'The in-app LiteRT-LM engine can\'t read images. Switch to llama.cpp (CPU) in Engines to use images.'
 const IMAGE_OMITTED = { type: 'text', text: '[image omitted: this engine cannot read images]' }
 
 /** POST /messages with an image in a new chat; `model` picks a remote one. */
@@ -194,4 +195,35 @@ test('a local turn on llama.cpp in a thread with 5 stop strings is sent all 5', 
   const sent = textEngine(t)
   await turnWithFiveStops(routes(t, 'llama-server'))
   assert.deepEqual(sent[0].stop, FIVE_STOPS)
+})
+
+// The in-app llama.cpp engine runs llama-server's own engine inside the app, so its turns go as llama-server's do:
+// the chat's tools, images and every stop string. The rules above are the in-app LiteRT-LM engine's.
+const SDK_LLAMA = { id: 'llama.cpp-cpu', kind: 'llama.cpp' }
+
+test('a local turn on the in-app llama.cpp engine keeps the chat\'s tools and its forced first search', async (t) => {
+  const sent = textEngine(t)
+  await turn(routes(t, 'turbollm-sdk', SDK_LLAMA))
+  assert.deepEqual(names(sent[0]), ['web_search', 'run_code'])
+  assert.deepEqual(sent[0].tool_choice, { type: 'function', function: { name: 'web_search' } })
+})
+
+test('an image sent on the in-app llama.cpp engine goes to it as an image part', async (t) => {
+  const sent = textEngine(t)
+  const { res } = await sendImage(routes(t, 'turbollm-sdk', SDK_LLAMA))
+  assert.equal(res.status, 200)
+  await res.text()
+  assert.deepEqual(lastUserContent(sent[0]), [{ type: 'text', text: 'What is this?' }, { type: 'image_url', image_url: { url: IMAGE } }])
+})
+
+test('a local turn on the in-app llama.cpp engine in a thread with 5 stop strings is sent all 5', async (t) => {
+  const sent = textEngine(t)
+  await turnWithFiveStops(routes(t, 'turbollm-sdk', SDK_LLAMA))
+  assert.deepEqual(sent[0].stop, FIVE_STOPS)
+})
+
+test('a local turn on the in-app LiteRT-LM engine is still sent no tools', async (t) => {
+  const sent = textEngine(t)
+  await turn(routes(t, 'turbollm-sdk', { id: 'litert-lm', kind: 'litert-lm' }))
+  assert.equal(sent[0].tools, undefined)
 })

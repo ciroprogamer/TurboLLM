@@ -56,9 +56,10 @@ export class AudioReplyError extends Error {
 
 /** One runtime's way of getting a spoken reply from a local engine. */
 export interface AudioReplyRuntime {
-  /** Ask the engine at `baseUrl` (`http://127.0.0.1:<port>`) for a reply. `signal` aborts it: the engine is told to
+  /** Ask the engine at `baseUrl` (`http://127.0.0.1:<port>`) for a reply, sending `headers` with it (the in-app
+   *  engine's bearer). `signal` aborts it: the engine is told to
    *  stop, and what had arrived resolves as a `cancelled` reply rather than rejecting. */
-  reply(baseUrl: string, req: AudioReplyRequest, signal: AbortSignal): Promise<AudioReply>
+  reply(baseUrl: string, req: AudioReplyRequest, signal: AbortSignal, headers?: Record<string, string>): Promise<AudioReply>
 }
 
 /** The cap on a spoken reply when the caller names none. Audio tokens come to about a dozen a second of speech, so this

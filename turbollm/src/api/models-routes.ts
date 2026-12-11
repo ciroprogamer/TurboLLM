@@ -5,7 +5,7 @@ import type { Deps } from '../deps'
 import type { ModelEntry as ModelEntryView, ModelsList } from '../contract/models'
 import { engineForModel, type Registry } from '../engines/registry'
 import { isLocalOrAuthenticated } from '../auth'
-import { engineWithholdsVision, modelIncompatibility } from '../engines/compat'
+import { engineWithholdsVision, modelIncompatibility, requestKind } from '../engines/compat'
 import { ScannerError, type ModelEntry } from '../models/scanner'
 import { automaticProfile, configuredCtx, estimateVram, legacySeedProfile, type LoadProfile, resolveProfile, userSetProfile } from '../models/profile'
 import { getSysInfo } from '../sysinfo/sysinfo'
@@ -256,7 +256,7 @@ function overlayModel(
   const hidden = isModelHidden(snap, e.key)
   // An engine that reads no images (the in-app SDK engine, G-2) is not offered a model's vision; the scanned entry
   // keeps it, for when another engine is selected.
-  const vision = e.vision && !engineWithholdsVision(engine?.kind ?? '')
+  const vision = e.vision && !engineWithholdsVision(requestKind(engine))
   return {
     ...e, vision, loaded, hasProfile, configuredCtx: configuredCtxNow, lastTps, liveTps, benchTps,
     compatibleWithActiveEngine, incompatibleReason, sourceRepo, hidden,

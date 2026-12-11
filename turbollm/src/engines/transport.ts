@@ -61,11 +61,39 @@ export interface SdkLoadRequest {
   backend: 'auto' | 'cpu' | 'gpu'
   /** The SDK engine to load on (ADR-462); absent on the M1 legacy row, which the SDK routes by format. */
   engine?: string
+  /** The in-app llama.cpp engine's settings (the SDK's `LlamaSettings`); other engines ignore them. */
+  llama?: SdkLlamaSettings
+}
+
+/** The SDK's `LlamaSettings` on the wire: absent fields keep the SDK's defaults. */
+export interface SdkLlamaSettings {
+  mode: 'auto' | 'cpu' | 'hybrid' | 'gpu'
+  gpuApi: 'auto' | 'opencl' | 'vulkan'
+  /** gpu mode: layers on the GPU; absent = all. */
+  gpuLayers?: number
+  kvAllocation: 'default' | 'grow' | 'full'
+  kvTypeK: 'f16' | 'q8_0' | 'q4_0'
+  kvTypeV: 'f16' | 'q8_0' | 'q4_0'
+  flashAttention: 'auto' | 'on' | 'off'
+  /** Tokens per prompt batch; absent = 512. */
+  batchSize?: number
+  repack: boolean
+  /** A DFlash-family draft GGUF's path, for speculative decoding. */
+  draftModel?: string
+  /** The most tokens the draft proposes per step, never more than its block; absent = 4. */
+  draftMax?: number
+  /** llama-server's own options, after the fields above, which they override where they repeat one. Options that
+   *  download, reach the network, write files or choose devices are refused by the engine, by name. */
+  args?: string[]
 }
 
 /** What the SDK's status reports about the model it has loaded. */
 export interface SdkLoadedModel {
   contextSize?: number
+  /** One line each on where the model runs and why (a GPU that failed, a draft left unused, the mode Auto chose). */
+  notes?: string[]
+  /** The model answers llama-server's API itself (the in-app llama.cpp engine): every llama-server path reaches it. */
+  llamaServer?: boolean
 }
 
 interface SdkStatus {

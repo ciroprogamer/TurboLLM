@@ -595,6 +595,7 @@ export class BenchRunner {
     if (!entry) throw new BenchError('no_such_model', 'No model with that key.')
     if (entry.format !== 'gguf') throw new BenchError('unsupported_model', 'Auto-tune supports GGUF models only.')
     if (entry.incomplete || entry.parseError) throw new BenchError('model_not_loadable', 'This model is incomplete or unreadable.')
+    if (entry.draft) throw new BenchError('model_not_loadable', 'A draft model speeds up another model and is not tuned on its own.')
 
     this.cancelled = false
     this.engine = active

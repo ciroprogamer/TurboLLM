@@ -132,6 +132,6 @@ test('GET /api/v1/status counts a model still loading into a pool slot of its ow
   assert.equal(h.primary.status().state, 'stopped')
   assert.equal(await h.poolModels(), 1, 'still loading, nothing else loaded')
   open()
-  assert.deepEqual(await loading, { target: 'http://slot.invalid', manager: slot.manager, engineKind: 'llama-server', modelPath: '/models/bge-m3.gguf', modelName: 'bge-m3' })
+  assert.deepEqual(await loading, { target: 'http://slot.invalid', manager: slot.manager, engineKind: 'llama-server', requestKind: 'llama-server', modelPath: '/models/bge-m3.gguf', modelName: 'bge-m3' })
   assert.equal(await h.poolModels(), 1, 'loaded in its own slot, counted once')
 })

@@ -129,3 +129,45 @@ test('addLitertLm with fillEmptySelection false registers without selecting; wit
   const eng = loud.addLitertLm('litert-lm-android', '/lib/liblitert_lm_main.so', '1')
   assert.equal(loud.list().activeEngineId, eng.id)
 })
+
+// The in-app llama.cpp engine runs llama-server's own engine, and the SDK sends that llama.cpp's --version and --help:
+// the row's capabilities and version are read from them as a llama-server's are from its own binary (probe.ts).
+const LLAMA_SERVER_HELP = [
+  'version: 1.1.1-dev (build 0, commit be51313)',
+  'built with Clang for Android',
+  '',
+  '----- common params -----',
+  '',
+  '-c,    --ctx-size N                    size of the prompt context (default: 4096)',
+  '-ctk,  --cache-type-k TYPE             KV cache data type for K',
+  '                                       allowed values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1',
+  '',
+  '----- sampling params -----',
+  '',
+  '--min-p N                              min-p sampling (default: 0.05)',
+  '',
+  '----- speculative params -----',
+  '',
+  '--spec-type [none|draft-simple|draft-dflash|ngram-simple]',
+  '                                       type of speculative decoding to use (default: none)',
+  '-md,   --model-draft FNAME             draft model for speculative decoding',
+  '',
+].join('\n')
+
+test('an in-app llama.cpp row takes its capabilities and version from the llama-server help the SDK sends', () => {
+  const reg = emptyRegistry()
+  const eng = reg.upsertSdkEngine({ ...LLAMA_INFO, llamaServerHelp: LLAMA_SERVER_HELP }, SDK_URL)
+  for (const flag of ['--ctx-size', '--cache-type-k', '--min-p', '--spec-type', '--model-draft', 'spec-type:draft-dflash', 'spec-type:draft-simple']) {
+    assert.ok(eng.capabilities.flags.includes(flag), flag)
+  }
+  assert.ok(eng.capabilities.kvTypes.includes('q8_0'))
+  assert.equal(eng.version, '1.1.1-dev (build 0, commit be51313)')
+})
+
+test('an SDK row without llama-server help keeps no flags, which reads as unprobed', () => {
+  const reg = emptyRegistry()
+  const eng = reg.upsertSdkEngine(LITERT_INFO, SDK_URL)
+  assert.deepEqual(eng.capabilities, { kvTypes: [], flags: [] })
+  assert.equal(eng.version, 'in-app')
+})
+

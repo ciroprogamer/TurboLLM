@@ -8,10 +8,11 @@ import type { AudioReplyRuntime } from './types'
 export { AudioReplyError, DEFAULT_AUDIO_REPLY_MAX_TOKENS, type AudioReply, type AudioReplyRequest, type AudioReplyRuntime } from './types'
 
 const llamaCppRealtime: AudioReplyRuntime = {
-  reply: (baseUrl, req, signal) => requestRealtimeAudioReply(baseUrl, req, signal),
+  reply: (baseUrl, req, signal, headers) => requestRealtimeAudioReply(baseUrl, req, signal, {}, headers),
 }
 
-/** Keyed by the registry's engine `kind` (servingEngineKind). 'llama-server' is the kind of upstream llama.cpp and of
+/** Keyed by the kind whose request rules the engine follows (compat.ts requestKind): the in-app llama.cpp engine runs
+ *  llama-server's own engine, so it is 'llama-server' here too. Formerly the registry's engine `kind` (servingEngineKind). 'llama-server' is the kind of upstream llama.cpp and of
  *  its forks alike, so the kind alone cannot tell them apart; what does is the engine itself, which lists "audio" among
  *  the model's output modalities (modalities.ts) only when it has the realtime endpoint, and `speaksAudio` is only ever
  *  set from that answer. llamafile and KoboldCpp are other kinds and have no entry. */

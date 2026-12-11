@@ -59,6 +59,45 @@ export function defaultLitertLm(): LitertLmProfile {
   return { backend: 'auto' }
 }
 
+/** The in-app llama.cpp engine's load controls (the SDK's llama.cpp row on Android; the llama.cpp fork's
+ *  docs/android-fork-guide.md). Context, threads, the KV cache types, flash attention and the batch size come from
+ *  the shared fields (ctx, threads, kvTypeK/kvTypeV, flashAttn, uBatchSize); see sdkLlamaSettings in manager.ts.
+ *    mode      → where the layers run: auto (the hybrid on a Mali GPU reached through OpenCL, the CPU elsewhere),
+ *                cpu, hybrid (layers on the CPU, prompt batches on the GPU), gpu (gpuLayers layers on the GPU)
+ *    gpuApi    → the GPU API: auto (llama.cpp's default GPU), opencl, vulkan
+ *    gpuLayers → layers on the GPU in gpu mode; 0 = all of them
+ *    kvMemory  → how the KV cache claims memory: default (grows on a GPU, whole at load on the CPU), grow (grows on
+ *                the CPU too), full (claimed whole at load, so running out of memory shows at load, not mid-reply)
+ *    repack    → repack the weights for the CPU's fastest kernels (memory of their own); off keeps the file mapping */
+export interface InAppLlamaProfile {
+  mode: 'auto' | 'cpu' | 'hybrid' | 'gpu'
+  gpuApi: 'auto' | 'opencl' | 'vulkan'
+  gpuLayers: number
+  kvMemory: 'default' | 'grow' | 'full'
+  /** The in-app engine's own cache types, apart from kvTypeK/kvTypeV (llama-server's, q4_0 by default on Android): the
+   *  fork's fast CPU attention and OpenCL's attention on Mali take f16 and q8_0 caches only, so q4_0 is slower there. */
+  kvTypeK: 'f16' | 'q8_0' | 'q4_0'
+  kvTypeV: 'f16' | 'q8_0' | 'q4_0'
+  flashAttn: 'auto' | 'on' | 'off'
+  /** Tokens per prompt batch (n_ubatch); 0 = the engine's default, 512. */
+  batchSize: number
+  repack: boolean
+}
+
+export function defaultInAppLlama(): InAppLlamaProfile {
+  return {
+    mode: 'auto',
+    gpuApi: 'auto',
+    gpuLayers: 0,
+    kvMemory: 'default',
+    kvTypeK: 'f16',
+    kvTypeV: 'f16',
+    flashAttn: 'auto',
+    batchSize: 0,
+    repack: true,
+  }
+}
+
 /** vLLM-specific load controls (F-027). vLLM is a full server with richer load-time config
  *  than llama.cpp — these map to its CLI flags in {@link vllmProfileToArgs}. Defaults are
  *  deliberate no-ops (match vLLM's own defaults) so a fresh profile emits no extra flags:
@@ -176,6 +215,9 @@ export interface LoadProfile {
   vllm: VllmProfile
   /** LiteRT-LM load controls. See {@link LitertLmProfile}. Ignored by every other engine. */
   litertLm: LitertLmProfile
+  /** The in-app llama.cpp engine's controls. See {@link InAppLlamaProfile}. Absent = its defaults; ignored by every
+   *  other engine. */
+  inAppLlama?: InAppLlamaProfile
   /** GBNF grammar enforced at startup (--grammar). Empty string = no constraint.
    *  Power-user override for models that should always respond in a fixed format. */
   grammar: string
@@ -875,7 +917,7 @@ export function legacySeedProfile(m: ModelEntry, sys: SysInfo, defaults?: ModelD
 }
 
 /** The groups {@link resolveProfile} merges key by key, so a user-set view keeps only their set keys. */
-const NESTED_PROFILE_GROUPS = new Set(['sampling', 'gpu', 'vllm', 'litertLm'])
+const NESTED_PROFILE_GROUPS = new Set(['sampling', 'gpu', 'vllm', 'litertLm', 'inAppLlama'])
 
 function sameProfileValue(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
@@ -970,6 +1012,10 @@ export function resolveProfile(
     // vllm deep-merged for the same reason — old/partial profiles keep the defaults.
     vllm: { ...base.vllm, ...(savedFields.vllm ?? {}), ...(overrides?.vllm ?? {}) },
     litertLm: { ...base.litertLm, ...(savedFields.litertLm ?? {}), ...(overrides?.litertLm ?? {}) },
+    // Merged key by key like litertLm, and only when someone set it, so a profile without it stays without it.
+    ...(base.inAppLlama || savedFields.inAppLlama || overrides?.inAppLlama
+      ? { inAppLlama: { ...defaultInAppLlama(), ...(base.inAppLlama ?? {}), ...(savedFields.inAppLlama ?? {}), ...(overrides?.inAppLlama ?? {}) } }
+      : {}),
     // useMmproj has no UI control (only mmprojGpu — GPU-vs-CPU placement — is user-facing;
     // see ModelDetailDialog's "Vision encoder on GPU" toggle), so there is no legitimate way
     // for a saved profile or draft override to carry a meaningful `false` here. Forcing it to

@@ -20,7 +20,8 @@ import {
 } from '../engines/audio-reply'
 import { flattenInstructions, SPOKEN_REPLY_PLACEHOLDER, VOICE_MESSAGE_PLACEHOLDER, withUserNote, type TranscriptTurn } from '../engines/audio-reply/instructions'
 import { decodeWavClips } from '../engines/audio-reply/wav'
-import { servingEngineKind } from '../engines/serving'
+import { engineHeaders } from '../engines/engine-headers'
+import { servingEngineKind, servingRequestKind } from '../engines/serving'
 import { extractParams, requestLogConfig, summarizeRequest } from '../observability/request-log'
 import { openAiChatGateError } from './gate-errors'
 import type { RouteResult } from './model-router'
@@ -228,7 +229,8 @@ export async function handleAudioChatCompletion(c: Context, d: Deps, args: Audio
   await d.manager.whenModalitiesKnown()
   const primary = !route.remote && !route.manager
   const status = d.manager.status()
-  const runtime: AudioReplyRuntime | null = primary && status.model?.audioOut === true ? audioReplyRuntimeFor(route.engineKind ?? servingEngineKind(d)) : null
+  const transportKind = route.engineKind ?? servingEngineKind(d)
+  const runtime: AudioReplyRuntime | null = primary && status.model?.audioOut === true ? audioReplyRuntimeFor(route.requestKind ?? servingRequestKind(d)) : null
   if (!runtime) {
     return audioRefusalResponse(c, {
       status: 409,
@@ -266,7 +268,7 @@ export async function handleAudioChatCompletion(c: Context, d: Deps, args: Audio
     release?.()
   }
   try {
-    const reply = await runtime.reply(route.target, parsed.request, args.signal)
+    const reply = await runtime.reply(route.target, parsed.request, args.signal, engineHeaders(transportKind))
     if (reply.status === 'cancelled' || args.signal.aborted) {
       logId && d.requestLog!.finalize(logId, { status: 400, error: { code: 'client_disconnected', message: 'Client disconnected before the reply finished.' }, durationMs: Date.now() - startedAt })
       return audioRefusalResponse(c, { status: 400, error: { message: 'Client disconnected before the reply finished.', type: 'api_error', code: 'client_disconnected' } })

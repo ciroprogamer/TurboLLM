@@ -648,3 +648,45 @@ test("effort 'off' sets enable_thinking false and a zero thinking budget", () =>
   assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false })
   assert.equal(body.thinking_budget_tokens, 0)
 })
+
+// ── Speed without the engine's timings (LiteRT-LM's spawned server sends counts only) ──
+
+/** An SSE body whose chunks arrive `gapMs` apart, the first `gapMs` after the request (its prefill), so a turn's clock
+ *  sees real time pass between them. */
+function pacedSse(gapMs: number, ...chunks: unknown[]): Response {
+  const encoder = new TextEncoder()
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      for (const chunk of chunks) {
+        await new Promise((r) => setTimeout(r, gapMs))
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`))
+      }
+      controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+      controller.close()
+    },
+  })
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+const reasoning = (text: string) => ({ choices: [{ delta: { reasoning_content: text } }] })
+
+test('stats: without timings, a thinking reply is timed from its first reasoning token, which its token count includes', async () => {
+  const deps = fakeDeps({ engineKind: 'litert-lm' })
+  const p = fakePersistence()
+  // Three reasoning chunks, then the answer: most of the reply's time is thinking.
+  const engine = fakeEngine(() => pacedSse(150,
+    reasoning('Let me'), reasoning(' think'), reasoning(' it over.'), content('The answer, long enough to stream at once.'), stop,
+    { choices: [], usage: { prompt_tokens: 20, completion_tokens: 60 } }))
+  try {
+    await run(deps, p, approval(), () => {}, turnFor({ upstream: { modelField: 'm', modelName: 'Model', ctxMax: 4096, target: 'http://127.0.0.1:1', engineKind: 'litert-lm' } }))
+    const stats = p.finals[0].stats
+    assert.equal(stats.genTokens, 60)
+    // From the first reasoning token: the gaps before the next two reasoning chunks, the answer, stop and the usage,
+    // about 750 ms. From the answer's, about 300 ms, which made the speed 2.5 times too high.
+    assert.ok(stats.genMs! >= 650, `genMs ${stats.genMs}`)
+    assert.ok(stats.tps! <= 60 / 0.65, `tps ${stats.tps}`)
+    // The prefill ends at the first token too (about 150 ms in), not at the answer's (about 600 ms in).
+    assert.ok(stats.ttftMs! >= 550, `ttftMs ${stats.ttftMs}`)
+    assert.ok(stats.promptMs! >= 100 && stats.promptMs! < 350, `promptMs ${stats.promptMs}`)
+  } finally { engine.restore() }
+})

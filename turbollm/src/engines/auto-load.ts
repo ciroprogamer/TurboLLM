@@ -161,7 +161,8 @@ function resolveLastModel({ cfg, engine, findModel }: LocalResumeInput): LastMod
   if (!modelKey) return { kind: 'none-recorded' }
   const entry = findModel(modelKey)
   if (!entry) return unresolved({ code: 'model-not-in-library', modelKey })
-  if (entry.incomplete || entry.parseError) return unresolved({ code: 'model-not-loadable', modelKey })
+  // A draft never loads on its own (engine-lifecycle.ts draftLoadRefusal), so it is never resumed either.
+  if (entry.incomplete || entry.parseError || entry.draft) return unresolved({ code: 'model-not-loadable', modelKey })
   const detail = incompatibilityDetail(engine, entry, cfg.showAllEngineModels)
   if (detail) {
     const { name: engineName, kind: engineKind } = engine

@@ -402,6 +402,10 @@ export interface MessageStats {
   model: string
   aborted: boolean
   heardMs?: number
+  /** Speculative decoding only: the tokens the draft model proposed over the reply, and how many of them the model
+   *  kept (the engine's `timings.draft_n` and `draft_n_accepted`). */
+  draftTokens?: number
+  draftAccepted?: number
 }
 
 /** A file a run_python call handed back (GitHub #52). */

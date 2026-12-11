@@ -161,13 +161,25 @@ export async function probe(bin: string): Promise<ProbeResult> {
   let version = m ? m[1].trim() : trimLen(firstNonEmptyLine(v.out), 100)
   if (!version) version = 'unknown'
 
-  const flags = extractFlags(h.out)
-  const kvTypes = detectKvTypes(h.out, flags.includes('--cache-type-k'))
-  const flagInfo = flags.map((f) => classifyFlag(f, h.out))
+  return { version, capabilities: capabilitiesFromHelp(h.out) }
+}
 
-  for (const t of extractSpecTypeValues(h.out)) flags.push(`spec-type:${t}`)
+/** What a llama-server's `--help` text says it takes: the same reading for a binary's output and for the help text
+ *  the Android app's in-app llama.cpp engine reports (it runs llama-server's own engine, GET /sdk/v1/engines). */
+export function capabilitiesFromHelp(helpText: string): ProbeResult['capabilities'] {
+  const flags = extractFlags(helpText)
+  const kvTypes = detectKvTypes(helpText, flags.includes('--cache-type-k'))
+  const flagInfo = flags.map((f) => classifyFlag(f, helpText))
 
-  return { version, capabilities: { kvTypes, flags: [...new Set(flags)].sort(), flagInfo, probeFormat: PROBE_FORMAT } }
+  for (const t of extractSpecTypeValues(helpText)) flags.push(`spec-type:${t}`)
+
+  return { kvTypes, flags: [...new Set(flags)].sort(), flagInfo, probeFormat: PROBE_FORMAT }
+}
+
+/** The version line of llama-server's `--version` output ("1.1.1-dev (build 0, commit be51313)"), or null. */
+export function versionFromHelp(text: string): string | null {
+  const m = RE_VERSION.exec(text)
+  return m ? m[1].trim() : null
 }
 
 type BinFormat = 'pe' | 'elf' | 'macho' | 'unknown'

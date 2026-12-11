@@ -24,6 +24,7 @@ import { createAudioFramer, type AudioFramer } from './audio-frames.js'
 import { HEARD_COMPLETE_FRACTION, heardPcm, heardText } from './spoken-reply-cut.js'
 import { buildAudioReplyInstructions } from './chat-compaction.js'
 import type { ChatUpstream } from './chat-upstream.js'
+import { engineHeaders } from '../engines/engine-headers'
 import type { Conversation, Message, MessageStats } from './db.js'
 import type { EmitSink } from './emit-sink.js'
 import { resilientSink } from './generation-core.js'
@@ -49,7 +50,7 @@ export async function prepareAudioReplyTurn(
   turn: { audio: string[]; images: string[]; text: string },
 ): Promise<SpokenTurnCheck> {
   // A linked host's model and a pool slot's never carry speaksAudio, whatever engine they run.
-  const runtime = upstream.remote || !upstream.speaksAudio ? null : audioReplyRuntimeFor(upstream.engineKind)
+  const runtime = upstream.remote || !upstream.speaksAudio ? null : audioReplyRuntimeFor(upstream.requestKind ?? upstream.engineKind)
   if (!runtime) {
     return {
       ok: false, status: 409, code: 'audio_output_unsupported',
@@ -143,7 +144,7 @@ async function runSpokenTurn(d: Deps, emit: EmitSink, ctx: AudioReplyCtx): Promi
   d.transcripts?.pause()
   let settled: { reply: AudioReply } | { error: unknown }
   try {
-    settled = { reply: await ctx.turn.runtime.reply(upstream.target, spokenRequest(ctx, framer), ac.signal) }
+    settled = { reply: await ctx.turn.runtime.reply(upstream.target, spokenRequest(ctx, framer), ac.signal, engineHeaders(upstream.engineKind ?? '')) }
   } catch (error) {
     settled = { error }
   } finally {

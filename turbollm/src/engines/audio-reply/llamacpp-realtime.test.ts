@@ -345,7 +345,7 @@ class FakeSocket implements RealtimeSocket {
   sent: any[] = []
   calls: string[] = []
   private handlers: Record<string, (...a: any[]) => void> = {}
-  constructor(readonly url: string) {
+  constructor(readonly url: string, readonly options?: { headers?: Record<string, string> }) {
     FakeSocket.last = this
   }
   on(event: string, fn: (...a: any[]) => void): void {
@@ -495,3 +495,17 @@ test('transport: an onAudio that throws is logged, and the reply resolves as it 
   assert.deepEqual(untimed(reply), untimed(await plain.pending))
   assert.ok(warned.mock.callCount() >= 1)
 })
+
+// The in-app llama.cpp engine runs llama-server's engine behind the SDK's server, which takes its bearer at the
+// socket's handshake; a llama-server of its own takes none.
+test('the socket opens with the headers it is given, and with none when there are none', () => {
+  const ac = new AbortController()
+  void requestRealtimeAudioReply('http://127.0.0.1:1', spoken(), ac.signal, { WebSocket: FakeSocket }, { authorization: 'Bearer sdk-token' }).catch(() => {})
+  assert.deepEqual(FakeSocket.last.options, { headers: { authorization: 'Bearer sdk-token' } })
+  ac.abort()
+  const other = new AbortController()
+  void requestRealtimeAudioReply('http://127.0.0.1:1', spoken(), other.signal, { WebSocket: FakeSocket }).catch(() => {})
+  assert.equal(FakeSocket.last.options, undefined)
+  other.abort()
+})
+

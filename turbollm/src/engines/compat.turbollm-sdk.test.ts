@@ -4,11 +4,13 @@ import {
   engineAcceptsFormat,
   engineFormats,
   engineModelAlias,
+  engineWithholdsEmbeddings,
   engineWithholdsTools,
   engineWithholdsVision,
   manualLoadRefusal,
   modelIncompatibility,
   readsOnlyLitertlm,
+  requestKind,
   shapeForEngine,
   type EngineFormatRef,
   type ModelFormat,
@@ -158,3 +160,18 @@ function registryWith(row: EngineFormatRef): Pick<Registry, 'active' | 'layaEngi
   const engine = { id: 'row', binPath: '', version: 'in-app', capabilities: { kvTypes: [], flags: [] }, addedAt: '', name: '', ...row }
   return { active: () => engine, layaEngine: () => undefined }
 }
+
+// The in-app llama.cpp engine takes llama-server's requests; the in-app LiteRT-LM engine and the M1 legacy row (which
+// also serves LiteRT-LM bundles) keep the SDK's own rules.
+test("requestKind: the in-app llama.cpp row follows llama-server's request rules, every other row its own kind", () => {
+  const sdk = (sdkEngine?: { id: string; kind: string }) => ({ kind: 'turbollm-sdk', ...(sdkEngine ? { sdkEngine: { ...sdkEngine, formats: [], backends: [] } } : {}) }) as never
+  assert.equal(requestKind(sdk({ id: 'llama.cpp-cpu', kind: 'llama.cpp' })), 'llama-server')
+  assert.equal(requestKind(sdk({ id: 'litert-lm', kind: 'litert-lm' })), 'turbollm-sdk')
+  assert.equal(requestKind(sdk()), 'turbollm-sdk')
+  assert.equal(requestKind({ kind: 'llama-server' }), 'llama-server')
+  assert.equal(requestKind(null), '')
+  for (const rule of [engineWithholdsTools, engineWithholdsVision, engineWithholdsEmbeddings]) {
+    assert.equal(rule(requestKind(sdk({ id: 'llama.cpp-cpu', kind: 'llama.cpp' }))), false, rule.name)
+    assert.equal(rule(requestKind(sdk({ id: 'litert-lm', kind: 'litert-lm' }))), true, rule.name)
+  }
+})

@@ -7,7 +7,8 @@ import type { ChildProcess } from 'node:child_process'
 import { AttachedTransport, SdkEngineError, SpawnedTransport } from './transport'
 import { fakeSdk, sdkAccepted, sdkStatus } from '../test-support/fake-sdk'
 import type { Engine } from '../config/config'
-import { sdkLoadRequest, type StartOpts } from './manager'
+import { sdkLlamaArgs, sdkLoadRequest, type StartOpts } from './manager'
+import { defaultInAppLlama, type LoadProfile } from '../models/profile'
 
 const SDK_URL = 'http://sdk.invalid:1'
 const LOAD = { path: '/data/models/qwen.gguf', backend: 'auto' as const }
@@ -195,4 +196,92 @@ test('the SDK\'s engine_format_mismatch refusal is model_load_failed carrying th
   assert.equal(err.message, message)
   assert.deepEqual(sdk.sent[0].body, { ...LOAD, engine: 'litert-lm' })
   assert.deepEqual(sdk.routesCalled(), ['POST /sdk/v1/load'], 'no retry')
+})
+
+// The in-app llama.cpp engine takes the profile's inAppLlama group alone; a LiteRT-LM load carries none of it.
+
+function llamaProfile(fields: Partial<LoadProfile>): LoadProfile {
+  return { ctx: 4096, threads: 4, kvTypeK: 'f16', kvTypeV: 'f16', flashAttn: 'auto', ...fields } as LoadProfile
+}
+
+const SDK_LLAMA_ROW = { id: 'llama.cpp-cpu', kind: 'llama.cpp', formats: ['gguf' as const], backends: ['cpu' as const, 'gpu' as const] }
+
+test('a load on the llama.cpp SDK row sends the in-app llama settings', () => {
+  const profile = llamaProfile({
+    inAppLlama: {
+      mode: 'hybrid', gpuApi: 'opencl', gpuLayers: 0, kvMemory: 'full', kvTypeK: 'q8_0', kvTypeV: 'q8_0',
+      flashAttn: 'on', batchSize: 1024, repack: false,
+    },
+  })
+  const request = sdkLoadRequest({ ...sdkRowOpts(SDK_LLAMA_ROW), profile })
+  assert.deepEqual(request.llama, {
+    mode: 'hybrid', gpuApi: 'opencl', kvAllocation: 'full', kvTypeK: 'q8_0', kvTypeV: 'q8_0',
+    flashAttention: 'on', batchSize: 1024, repack: false,
+  })
+})
+
+test('a profile without in-app llama settings sends their defaults: an f16 cache and flash attention on auto', () => {
+  const request = sdkLoadRequest({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ inAppLlama: undefined }) })
+  assert.deepEqual(request.llama, {
+    mode: 'auto', gpuApi: 'auto', kvAllocation: 'default', kvTypeK: 'f16', kvTypeV: 'f16',
+    flashAttention: 'auto', repack: true,
+  })
+})
+
+test("llama-server's cache types, flash attention and batch size do not reach the in-app engine", () => {
+  const profile = llamaProfile({ kvTypeK: 'q4_0', kvTypeV: 'q4_0', flashAttn: 'on', uBatchSize: 2048, inAppLlama: { mode: 'gpu' } as LoadProfile['inAppLlama'] })
+  const request = sdkLoadRequest({ ...sdkRowOpts(SDK_LLAMA_ROW), profile })
+  assert.equal(request.llama?.kvTypeK, 'f16')
+  assert.equal(request.llama?.kvTypeV, 'f16')
+  assert.equal(request.llama?.flashAttention, 'auto')
+  assert.equal(request.llama?.batchSize, undefined)
+})
+
+test('gpu layers reach the SDK only when some are set', () => {
+  const inAppLlama = { ...defaultInAppLlama(), mode: 'gpu' as const, gpuApi: 'vulkan' as const, gpuLayers: 12, kvMemory: 'grow' as const }
+  const request = sdkLoadRequest({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ inAppLlama }) })
+  assert.equal(request.llama?.gpuLayers, 12)
+  assert.equal(request.llama?.kvAllocation, 'grow')
+})
+
+test('a load on the LiteRT-LM SDK row sends no llama settings', () => {
+  const opts = sdkRowOpts({ id: 'litert-lm', kind: 'litert-lm', formats: ['litertlm'], backends: ['gpu', 'cpu'] })
+  assert.equal('llama' in sdkLoadRequest({ ...opts, profile: llamaProfile({}) }), false)
+})
+
+// The in-app llama.cpp engine runs llama-server's own engine: a load sends it the llama-server flags the profile builds
+// (profileToArgs, from the flags its --help lists), less those the in-app load sets its own way, then the user's own
+// extra arguments as typed.
+
+test('a load on the llama.cpp SDK row sends the llama-server flags, less those its own settings set', () => {
+  const profile = llamaProfile({ threads: 0, extraArgs: ['--seed', '7'] })
+  const extraArgs = ['-c', '8192', '-ngl', '99', '--parallel', '1', '--cache-type-k', 'q4_0', '--flash-attn', 'on', '--batch-size', '512',
+    '--ubatch-size', '512', '--jinja', '--min-p', '0.1', '--repeat-penalty', '1.1', '--seed', '7']
+  const request = sdkLoadRequest({ ...sdkRowOpts(SDK_LLAMA_ROW), profile, extraArgs })
+  assert.deepEqual(request.llama?.args, ['--parallel', '1', '--jinja', '--min-p', '0.1', '--repeat-penalty', '1.1', '--seed', '7'])
+})
+
+test('an automatic thread count is left to llama.cpp, and a chosen one is sent', () => {
+  const extraArgs = ['--threads', '4', '--jinja']
+  assert.deepEqual(sdkLlamaArgs({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ threads: 0, extraArgs: [] }), extraArgs }), ['--jinja'])
+  assert.deepEqual(sdkLlamaArgs({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ threads: 4, extraArgs: [] }), extraArgs }), ['--threads', '4', '--jinja'])
+})
+
+test('a DFlash draft goes by the typed draft fields; every other draft mode goes as its llama-server flags', () => {
+  const dflash = ['--spec-type', 'draft-dflash', '--spec-draft-model', '/m/d.gguf', '--spec-draft-n-max', '16', '--jinja']
+  assert.deepEqual(sdkLlamaArgs({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ speculative: 'dflash', draftModelPath: '/m/d.gguf', extraArgs: [] }), extraArgs: dflash }), ['--jinja'])
+  const draft = ['--spec-type', 'draft-simple', '--model-draft', '/m/small.gguf', '--draft-max', '16', '--draft-min', '1']
+  assert.deepEqual(sdkLlamaArgs({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ speculative: 'draft', draftModelPath: '/m/small.gguf', extraArgs: [] }), extraArgs: draft }), draft)
+})
+
+test("the user's own extra arguments reach the in-app engine as typed, even one its settings would otherwise set", () => {
+  const own = ['-c', '2048', '--top-n-sigma', '1']
+  const request = sdkLoadRequest({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ extraArgs: own }), extraArgs: ['-c', '4096', '--jinja', ...own] })
+  assert.deepEqual(request.llama?.args, ['--jinja', ...own])
+})
+
+test('a load with no profile or nothing to add sends no llama-server flags', () => {
+  assert.deepEqual(sdkLlamaArgs(sdkRowOpts(SDK_LLAMA_ROW)), [])
+  const request = sdkLoadRequest({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ extraArgs: [] }), extraArgs: ['-c', '4096'] })
+  assert.equal('args' in (request.llama ?? {}), false)
 })

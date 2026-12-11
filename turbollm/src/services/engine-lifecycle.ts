@@ -18,6 +18,7 @@ import { manualLoadRefusal, readsOnlyLitertlm } from '../engines/compat'
 import { engineForModel } from '../engines/registry'
 import { buildStartOpts } from '../engines/start-opts'
 import type { LoadProfile } from '../models/profile'
+import { draftLoadRefusal } from '../models/scanner'
 import { autoThreadCount, getSysInfo } from '../sysinfo/sysinfo'
 import { litertLmProfileToConfig } from '../engines/litert-lm'
 import { launchFieldsRefusal, launchKeyRequired, loadsWithNow } from '../api/profile-validate'
@@ -76,6 +77,9 @@ export async function startEngine(c: Context, d: Deps, b: EngineStartBody): Prom
     if (entry.incomplete || entry.parseError) {
       return err(c, 409, 'model_not_loadable', 'This model is incomplete or unreadable.')
     }
+    // A speculative-decoding draft cannot chat: it only proposes tokens for the model it was trained beside, which then
+    // verifies them. Started alone it fails (a DFlash draft needs its target's hidden states) or answers nonsense.
+    if (entry.draft) return err(c, 409, 'draft_model', draftLoadRefusal(entry.name, entry.draft))
     // A load asked for by hand starts on the selected engine whatever the model's format, audio tower or Jev vLLM
     // requirement (spec 03 §2b/2c, ADR-434 (g)), and fails with that engine's own error if it cannot load it: only a
     // Laya model with no Laya engine is refused here (compat.ts manualLoadRefusal). This refused every model the

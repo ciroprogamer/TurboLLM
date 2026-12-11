@@ -478,6 +478,56 @@ test('a complete turn still prefers the engine usage/timings numbers over the fa
   }
 })
 
+test('a reply sped up by a draft model records how many of the draft\'s tokens the model kept', async () => {
+  const h = mkHarness()
+  const f = fakeUpstream(async (c) => {
+    const s = c as Scripted
+    s.write(sseLine({ choices: [{ delta: { content: 'Paris' } }] }))
+    s.write(sseLine({
+      choices: [{ delta: {}, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 20, completion_tokens: 48 },
+      timings: { prompt_n: 20, prompt_ms: 50, prompt_per_second: 400, predicted_n: 48, predicted_ms: 1800, predicted_per_second: 26.7, draft_n: 120, draft_n_accepted: 35 },
+    }))
+    s.write('data: [DONE]\n\n')
+    s.close()
+  })
+  try {
+    const seeded = seed(h.store)
+    await runGeneration(h.d, () => {}, ctxFor(seeded, new AbortController()) as never)
+    const row = h.store.getMessage(seeded.assistantMsg.id)!
+    assert.equal(row.stats.draftTokens, 120)
+    assert.equal(row.stats.draftAccepted, 35)
+  } finally {
+    f.restore()
+    h.cleanup()
+  }
+})
+
+test('a reply without a draft records no draft numbers', async () => {
+  const h = mkHarness()
+  const f = fakeUpstream(async (c) => {
+    const s = c as Scripted
+    s.write(sseLine({ choices: [{ delta: { content: 'Paris' } }] }))
+    s.write(sseLine({
+      choices: [{ delta: {}, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 20, completion_tokens: 4 },
+      timings: { prompt_n: 20, prompt_ms: 50, prompt_per_second: 400, predicted_n: 4, predicted_ms: 100, predicted_per_second: 40 },
+    }))
+    s.write('data: [DONE]\n\n')
+    s.close()
+  })
+  try {
+    const seeded = seed(h.store)
+    await runGeneration(h.d, () => {}, ctxFor(seeded, new AbortController()) as never)
+    const row = h.store.getMessage(seeded.assistantMsg.id)!
+    assert.equal('draftTokens' in row.stats, false)
+    assert.equal('draftAccepted' in row.stats, false)
+  } finally {
+    f.restore()
+    h.cleanup()
+  }
+})
+
 // ── 5. Engine errors inside a 200 stream, and in a non-OK body ────────────────
 
 test('an in-stream {"error": …} chunk ends the turn with the engine\'s message and keeps the text so far', async () => {

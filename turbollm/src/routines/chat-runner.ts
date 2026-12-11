@@ -24,7 +24,7 @@ import { engineModelAlias } from '../engines/compat'
 import { executeToolCallWithApproval } from '../tools/execute-with-approval'
 import { ToolLoopTracker, LOOP_BREAK_AFTER, LOOP_ABORT_AFTER } from './runaway-guard'
 import { stallRoutineRun, type PendingRoutineToolCall } from './approval'
-import { servingEngineKind } from '../engines/serving'
+import { servingEngineKind, servingRequestKind } from '../engines/serving'
 import { runGenerationCore, type GenerationFailure, type GenerationMessage, type GenerationOutcome, type LoopOptions, type PendingToolCall, type ToolCallVerdict, type ToolRound } from '../chat/generation-core'
 import type { ChatUpstream } from '../chat/chat-upstream'
 import type { PinnedRoute } from './model-swap'
@@ -213,6 +213,7 @@ function routineUpstream(d: Deps, modelKey: string, route?: PinnedRoute): ChatUp
     ctxMax: local?.engineKind ? 0 : ms.model?.ctx ?? 0,
     target,
     engineKind,
+    requestKind: local?.requestKind ?? local?.engineKind ?? servingRequestKind(d),
     // The routine's model, for whether a LiteRT-LM one calls tools (litertLmToolsFor).
     libraryKey: servedKey,
   }

@@ -15,9 +15,9 @@
 // the callers strip fences and find the object, so a LiteRT-LM model is not sent it and writes its JSON its own way.
 // llama.cpp and the other engines keep it.
 import type { Deps } from '../deps'
-import { engineWithholdsTools, shapeForEngine } from '../engines/compat'
+import { engineWithholdsTools, shapeForEngine, TURBOLLM_SDK_KIND } from '../engines/compat'
 import { engineErrorReason, engineErrorText } from '../engines/engine-error'
-import { servingEngineKind } from '../engines/serving'
+import { servingEngineKind, servingRequestKind } from '../engines/serving'
 import { engineRequestHeaders } from '../engines/engine-headers'
 
 /** The model's text for `body` (a non-streaming chat request), or why there is none: the engine's own reason when it
@@ -29,15 +29,17 @@ export async function jsonCompletion(
   timeoutMs: number,
 ): Promise<{ content: string } | { error: string }> {
   const kind = servingEngineKind(d)
+  const rules = servingRequestKind(d)
   const b: Record<string, unknown> = { ...body }
-  // The in-app SDK engine refuses response_format and tools with a 400 (ADR-447 point 7).
-  if (kind === 'litert-lm' || kind === 'turbollm-sdk') delete b.response_format
-  if (engineWithholdsTools(kind)) delete b.tools
+  // The in-app LiteRT-LM engine refuses response_format and tools with a 400 (ADR-447 point 7); the in-app llama.cpp
+  // engine takes both, as llama-server does (compat.ts requestKind).
+  if (rules === 'litert-lm' || rules === TURBOLLM_SDK_KIND) delete b.response_format
+  if (engineWithholdsTools(rules)) delete b.tools
   try {
     const res = await fetch(`${target}/v1/chat/completions`, {
       method: 'POST',
       headers: engineRequestHeaders(kind, new Headers({ 'Content-Type': 'application/json' })),
-      body: JSON.stringify(shapeForEngine(kind, b)),
+      body: JSON.stringify(shapeForEngine(rules, b)),
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (!res.ok) {

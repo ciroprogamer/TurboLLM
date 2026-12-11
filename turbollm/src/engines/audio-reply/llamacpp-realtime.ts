@@ -149,9 +149,14 @@ export interface RealtimeSocket {
   terminate(): void
 }
 
+/** The socket's options: the request headers it opens with (the in-app engine's bearer). */
+export interface RealtimeSocketOptions {
+  headers?: Record<string, string>
+}
+
 export interface RealtimeDeps {
   /** The socket constructor; the `ws` package by default. */
-  WebSocket?: new (url: string) => RealtimeSocket
+  WebSocket?: new (url: string, options?: RealtimeSocketOptions) => RealtimeSocket
   setTimeout?: (fn: () => void, ms: number) => unknown
   clearTimeout?: (handle: unknown) => void
   /** The whole request's budget. Generous: a reply on a CPU takes seconds, a long one minutes. */
@@ -185,7 +190,8 @@ function realtimeUrl(baseUrl: string): string {
   return u.toString()
 }
 
-/** Asks the llama-server at `baseUrl` for one spoken reply. Resolves when the engine says `response.done` (and closes
+/** Asks the llama-server at `baseUrl` for one spoken reply, opening its socket with `headers` (the in-app engine's
+ *  bearer: its llama-server runs inside the app, behind the SDK's server). Resolves when the engine says `response.done` (and closes
  *  the session at once, which frees the slot), or with `cancelled` and whatever arrived when `signal` fires. Rejects
  *  with an AudioReplyError: `engine_unreachable` when it cannot connect, `invalid_request` or `engine_error` with the
  *  engine's own message when it answers with an `error` event, `timeout` when the budget runs out. */
@@ -194,8 +200,9 @@ export function requestRealtimeAudioReply(
   req: AudioReplyRequest,
   signal: AbortSignal,
   deps: RealtimeDeps = {},
+  headers?: Record<string, string>,
 ): Promise<AudioReply> {
-  const Socket = deps.WebSocket ?? (require('ws') as { WebSocket: new (url: string) => RealtimeSocket }).WebSocket
+  const Socket = deps.WebSocket ?? (require('ws') as { WebSocket: new (url: string, options?: RealtimeSocketOptions) => RealtimeSocket }).WebSocket
   const later = deps.setTimeout ?? ((fn, ms) => setTimeout(fn, ms))
   const cancelTimer = deps.clearTimeout ?? ((h) => clearTimeout(h as ReturnType<typeof setTimeout>))
   const timeoutMs = deps.timeoutMs ?? REALTIME_TIMEOUT_MS
@@ -222,7 +229,7 @@ export function requestRealtimeAudioReply(
     const collector = createRealtimeCollector(Date.now, streamAudio)
     let ws: RealtimeSocket
     try {
-      ws = new Socket(realtimeUrl(baseUrl))
+      ws = new Socket(realtimeUrl(baseUrl), headers && Object.keys(headers).length > 0 ? { headers } : undefined)
     } catch (err) {
       reject(new AudioReplyError('engine_unreachable', `Could not reach the audio engine: ${(err as Error).message}`))
       return

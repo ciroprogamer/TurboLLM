@@ -98,12 +98,44 @@ test('the load body maps the profile: path, ctx, threads and the LiteRT-LM backe
   assert.deepEqual(sdk.sent[0].body, { path: MODEL_PATH, contextSize: 16384, threads: 6, backend: 'gpu' })
 })
 
-test('a profile that sets no ctx or threads leaves them to the SDK, and the backend is auto', async (t) => {
+test('a profile that sets no ctx or threads leaves them to the SDK, the backend is auto, and the in-app llama.cpp settings are their defaults', async (t) => {
   const { manager, sdk } = attachedManager(t, loadsToReady)
 
   await manager.load(sdkEngineLoad({ profile: { ctx: 0, threads: 0 } as LoadProfile }))
 
-  assert.deepEqual(sdk.sent[0].body, { path: MODEL_PATH, backend: 'auto' })
+  assert.deepEqual(sdk.sent[0].body, {
+    path: MODEL_PATH,
+    backend: 'auto',
+    llama: { mode: 'auto', gpuApi: 'auto', kvAllocation: 'default', kvTypeK: 'f16', kvTypeV: 'f16', flashAttention: 'auto', repack: true },
+  })
+})
+
+test('a DFlash draft in the profile reaches the in-app llama.cpp engine, with the draft window when one is set', async (t) => {
+  const { manager, sdk } = attachedManager(t, loadsToReady)
+  const draftPath = '/data/user/0/dev.turbollm.android/files/models/lfm3-dspark.gguf'
+  const profile = { ctx: 0, threads: 0, speculative: 'dflash', draftModelPath: draftPath, draftMax: 3 } as LoadProfile
+
+  await manager.load(sdkEngineLoad({ profile }))
+
+  const llama = (sdk.sent[0].body as { llama: Record<string, unknown> }).llama
+  assert.equal(llama.draftModel, draftPath)
+  assert.equal(llama.draftMax, 3)
+})
+
+test('the in-app engine gets no draft unless the profile picks DFlash with a draft file', async (t) => {
+  for (const profile of [
+    { ctx: 0, threads: 0, speculative: 'draft', draftModelPath: '/models/small.gguf' },
+    { ctx: 0, threads: 0, speculative: 'dflash', draftModelPath: '' },
+    { ctx: 0, threads: 0, speculative: 'off', draftModelPath: '/models/lfm3-dspark.gguf', draftMax: 4 },
+  ]) {
+    const { manager, sdk } = attachedManager(t, loadsToReady)
+
+    await manager.load(sdkEngineLoad({ profile: profile as LoadProfile }))
+
+    const llama = (sdk.sent[0].body as { llama: Record<string, unknown> }).llama
+    assert.equal(llama.draftModel, undefined, JSON.stringify(profile))
+    assert.equal(llama.draftMax, undefined, JSON.stringify(profile))
+  }
 })
 
 test('E-51: the running model\'s context is the one the SDK really loaded, not the daemon\'s default', async (t) => {
@@ -234,23 +266,38 @@ test('a model still loading when the existing readiness budget runs out is readi
   assert.equal(manager.status().err?.message, 'The model did not become ready within 600 seconds.')
 })
 
-test('the engine log is one line saying the engine is managed in-app', async (t) => {
+test('the engine log is one line saying the engine is managed in-app, and where its own output goes', async (t) => {
   const { manager } = attachedManager(t, loadsToReady)
 
   await manager.load(sdkEngineLoad())
 
   const log = readFileSync(manager.logPath(), 'utf8')
-  assert.deepEqual(log.trimEnd().split('\n'), ['Engine is managed in-app by the TurboLLM SDK; there is no engine log.'])
+  assert.deepEqual(log.trimEnd().split('\n'), ["Engine is managed in-app by the TurboLLM SDK; its own output goes to the app's log (logcat)."])
 })
 
-test('launch flags the SDK cannot apply (ngl, llama-server args) are named as ignored', async (t) => {
-  const { manager, sdk } = attachedManager(t, loadsToReady)
+const LITERT_ROW = { id: 'litert-lm', kind: 'litert-lm', formats: ['litertlm' as const], backends: ['gpu' as const, 'cpu' as const] }
+const LLAMA_ROW = { id: 'llama.cpp-cpu', kind: 'llama.cpp', formats: ['gguf' as const], backends: ['cpu' as const, 'gpu' as const] }
 
-  await manager.load(sdkEngineLoad({ extraArgs: ['-ngl', '99', '--flash-attn', 'on'] }))
+test('launch flags the in-app LiteRT-LM engine cannot apply are named as ignored, and not sent', async (t) => {
+  const { manager, sdk } = attachedManager(t, loadsToReady)
+  const load = sdkEngineLoad({ extraArgs: ['-ngl', '99', '--flash-attn', 'on'] })
+
+  await manager.load({ ...load, engine: { ...load.engine, sdkEngine: LITERT_ROW }, modelPath: '/models/m.litertlm' })
 
   const log = readFileSync(manager.logPath(), 'utf8')
   assert.match(log, /ignores these launch settings: -ngl 99 --flash-attn on/)
   assert.ok(!JSON.stringify(sdk.sent[0].body).includes('ngl'), 'they are not sent')
+})
+
+test('the in-app llama.cpp engine is sent its llama-server flags, less those its own settings set, and the log names them', async (t) => {
+  const { manager, sdk } = attachedManager(t, loadsToReady)
+  const load = sdkEngineLoad({ extraArgs: ['-ngl', '99', '--flash-attn', 'on', '--jinja', '--min-p', '0.1'] })
+
+  await manager.load({ ...load, engine: { ...load.engine, sdkEngine: LLAMA_ROW } })
+
+  const log = readFileSync(manager.logPath(), 'utf8')
+  assert.match(log, /\[turbollm\] llama-server options: --jinja --min-p 0\.1/)
+  assert.deepEqual((sdk.sent[0].body as { llama?: { args?: string[] } }).llama?.args, ['--jinja', '--min-p', '0.1'])
 })
 
 // Review C-3: the SDK's unload waits for a native load in progress, so a Stop during a slow load can take longer than

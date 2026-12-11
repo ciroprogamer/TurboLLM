@@ -2,11 +2,11 @@
 // → stopping → stopped, plus error. Owns the single running engine process.
 // Ports the verified Go manager to node:child_process.
 import { type ChildProcess, execFile, spawnSync } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createConnection, createServer } from 'node:net'
 import { dirname, join } from 'node:path'
 import type { ConfigStore, Engine } from '../config/config'
-import type { LoadProfile } from '../models/profile'
+import { defaultInAppLlama, type LoadProfile } from '../models/profile'
 import { mlxServerCommand } from './mlx'
 import { RotatingLogStream, readTail } from './engine-log'
 import { rapidMlxServerCommand } from './rapid-mlx'
@@ -16,7 +16,7 @@ import { koboldcppServerCommand } from './koboldcpp'
 import { llamafileServerCommand } from './llamafile'
 import { slotCacheDir } from './slot-cache'
 import { emitInvalidation } from '../events/bus'
-import { probeAudioInput, probeAudioOutput } from './modalities'
+import { type EngineEndpoint, probeAudioInput, probeAudioOutput } from './modalities'
 import { rememberLitertLmModel, type LitertLmRequestInfo } from './litert-lm-request'
 import { litertlmHeaderFromFile } from '../models/litertlm'
 import { isTetheredGroupLeader, spawnTethered } from '../util/tether'
@@ -27,6 +27,8 @@ import {
   SdkEngineError,
   SpawnedTransport,
   type EngineTransport,
+  type SdkLlamaSettings,
+  type SdkLoadedModel,
   type SdkLoadRequest,
 } from './transport'
 import { START_TIME_TOLERANCE_MS, processStartTimes } from '../util/process-start-time'
@@ -625,7 +627,8 @@ export class Manager {
   private beginAttachedSession(transport: AttachedTransport, opts: StartOpts): void {
     this.state = 'starting'
     this.session = freshSession()
-    // The SDK says nothing of audio input: the model is reported without it (learnAudioInput asks a spawned engine only).
+    // Unknown until the model is up: the in-app llama.cpp engine is asked as a spawned llama-server is (attachedReadiness);
+    // the in-app LiteRT-LM engine says nothing of it, so its model is reported without it.
     this.audioInput = null
     this.audioOutput = false
     this.port = 0
@@ -649,6 +652,11 @@ export class Manager {
       this.opts = withLoadedContext(opts, loaded.contextSize)
       this.state = 'running'
       this.lastActivity = Date.now()
+      this.appendAttachedEngineLog(loadNotes(loaded))
+      // llama-server's own engine runs in the app: its /props and /models say what the model hears and speaks.
+      if (loaded.llamaServer === true) {
+        this.learnModalities({ baseUrl: transport.target(), headers: transport.headers() }, () => this.transport === transport)
+      }
     } catch (e) {
       if (this.transport !== transport || this.state !== 'starting') return
       this.state = 'error'
@@ -669,17 +677,27 @@ export class Manager {
     this.session = freshSession()
   }
 
-  /** The engine log the logs route reads: there is no engine output to show, so it says so, and names the launch
-   *  settings the SDK does not apply (§6.6). Best-effort, as the spawned engine's log is. */
+  /** The engine log the logs route reads: the engine runs in the app, so it says so; the in-app llama.cpp engine's
+   *  llama-server flags, as they were sent; the launch settings the in-app LiteRT-LM engine does not apply (§6.6); and,
+   *  once the model is up, its load notes (appendAttachedEngineLog). Best-effort, as the spawned engine's log is. */
   private writeAttachedEngineLog(opts: StartOpts): string {
     const logPath = join(this.store.dir(), 'logs', `engine-${opts.engine.id}.log`)
     try {
       mkdirSync(dirname(logPath), { recursive: true })
-      writeFileSync(logPath, `${[SDK_ENGINE_LOG_LINE, ...ignoredLaunchSettings(opts)].join('\n')}\n`)
+      writeFileSync(logPath, `${[SDK_ENGINE_LOG_LINE, ...attachedLaunchLines(opts)].join('\n')}\n`)
     } catch (e) {
       console.warn(`[engine] log write failed: ${e instanceof Error ? e.message : String(e)}`)
     }
     return logPath
+  }
+
+  private appendAttachedEngineLog(lines: string[]): void {
+    if (lines.length === 0 || !this.logPathStr) return
+    try {
+      appendFileSync(this.logPathStr, `${lines.join('\n')}\n`)
+    } catch (e) {
+      console.warn(`[engine] log write failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
   }
 
   stop(): void {
@@ -850,20 +868,26 @@ export class Manager {
 
   /** Ask the engine that just became ready whether its model takes audio, once per load. The answer changes what
    *  /status says about the model, so the pages showing it are told. */
-  private async learnAudioInput(child: ChildProcess, port: number): Promise<void> {
-    const audio = await loadTiming.audioInput(port)
-    if (audio === null || this.child !== child || this.state !== 'running') return
+  private async learnAudioInput(at: EngineEndpoint, current: () => boolean): Promise<void> {
+    const audio = await loadTiming.audioInput(at)
+    if (audio === null || !current() || this.state !== 'running') return
     this.audioInput = audio
     if (audio !== (this.opts?.model.audio === true)) announceEngineChange()
   }
 
   /** Ask the engine that just became ready whether its model answers aloud, once per load, in the same guarded way as
    *  learnAudioInput. Only a "yes" changes anything: "no" and "does not say" are both the default. */
-  private async learnAudioOutput(child: ChildProcess, port: number): Promise<void> {
-    const audioOut = await loadTiming.audioOutput(port)
-    if (audioOut !== true || this.child !== child || this.state !== 'running') return
+  private async learnAudioOutput(at: EngineEndpoint, current: () => boolean): Promise<void> {
+    const audioOut = await loadTiming.audioOutput(at)
+    if (audioOut !== true || !current() || this.state !== 'running') return
     this.audioOutput = true
     announceEngineChange()
+  }
+
+  /** Both of the model's audio abilities, as the engine at `at` reports them, while `current` holds. */
+  private learnModalities(at: EngineEndpoint, current: () => boolean): void {
+    this.modalitiesLearned = Promise.all([this.learnAudioInput(at, current), this.learnAudioOutput(at, current)])
+      .then(() => undefined, () => undefined)
   }
 
   /** Clear a terminal error so a stale failure (e.g. a vLLM load that failed because the
@@ -1119,7 +1143,7 @@ export class Manager {
         if (this.child === child && this.state === 'starting') {
           this.state = 'running'
           this.lastActivity = Date.now()
-          this.modalitiesLearned = Promise.all([this.learnAudioInput(child, port), this.learnAudioOutput(child, port)]).then(() => undefined, () => undefined)
+          this.learnModalities(port, () => this.child === child)
         }
         return
       }
@@ -1245,31 +1269,125 @@ export function engineCommand(opts: StartOpts, port: number, slotSavePath?: stri
 const READINESS_TIMEOUT_MS = 600_000
 
 const TURBOLLM_SDK = 'turbollm-sdk'
-const SDK_ENGINE_LOG_LINE = 'Engine is managed in-app by the TurboLLM SDK; there is no engine log.'
+const SDK_ENGINE_LOG_LINE = 'Engine is managed in-app by the TurboLLM SDK; its own output goes to the app\'s log (logcat).'
 
 /** The app mints a new SDK token per process and hands it over in the environment: read on every call, never kept. */
 function sdkToken(): string | undefined {
   return process.env.TURBOLLM_ANDROID_SDK_TOKEN
 }
 
-/** The profile as the SDK's load takes it (architecture §6.6). An unset (0) ctx or threads is left to the SDK; ngl and
- *  the llama-server flags in extraArgs have no SDK equivalent (ignoredLaunchSettings). An SDK row names its SDK engine
- *  (ADR-462), so the SDK refuses a model that engine cannot read; the M1 legacy row names none and the SDK routes by
- *  format. */
+/** The profile as the SDK's load takes it (architecture §6.6). An unset (0) ctx or threads is left to the SDK. The in-app
+ *  llama.cpp engine runs llama-server's own engine, so it also takes the llama-server flags the profile makes
+ *  (sdkLlamaArgs); the in-app LiteRT-LM engine has no equivalent for them (attachedLaunchLines). An SDK row names its
+ *  SDK engine (ADR-462), so the SDK refuses a model that engine cannot read; the M1 legacy row names none and the SDK
+ *  routes by format. */
 export function sdkLoadRequest(opts: StartOpts): SdkLoadRequest {
   const engine = opts.engine.sdkEngine?.id
+  const args = loadsOnSdkLlama(opts) ? sdkLlamaArgs(opts) : []
+  const llama = loadsOnSdkLlama(opts) && (opts.profile || args.length > 0) ? sdkLlamaSettings(opts.profile, args) : undefined
   return {
     path: opts.modelPath,
     contextSize: opts.profile?.ctx || undefined,
     threads: opts.profile?.threads || undefined,
     backend: opts.litertLmConfig?.default.backend ?? 'auto',
     ...(engine ? { engine } : {}),
+    ...(llama ? { llama } : {}),
   }
 }
 
-function ignoredLaunchSettings(opts: StartOpts): string[] {
+/** A load the SDK's llama.cpp engine takes: its own row, or the legacy row with a model that is not a LiteRT-LM bundle. */
+function loadsOnSdkLlama(opts: StartOpts): boolean {
+  const kind = opts.engine.sdkEngine?.kind
+  if (kind !== undefined) return kind === 'llama.cpp'
+  return !opts.litertLmConfig && !opts.modelPath.toLowerCase().endsWith('.litertlm')
+}
+
+/** The profile's in-app llama.cpp settings (their defaults with no profile). Everything comes from its own group: the
+ *  shared kvTypeK/kvTypeV, flashAttn and uBatchSize are llama-server's, whose Android default (a q4_0 cache) would put
+ *  the attention of OpenCL on Mali on the CPU and slow the fork's CPU attention down. */
+export function sdkLlamaSettings(profile: LoadProfile | undefined, args: string[] = []): SdkLlamaSettings {
+  const inApp = { ...defaultInAppLlama(), ...(profile?.inAppLlama ?? {}) }
+  return {
+    mode: inApp.mode,
+    gpuApi: inApp.gpuApi,
+    ...(inApp.gpuLayers > 0 ? { gpuLayers: inApp.gpuLayers } : {}),
+    kvAllocation: inApp.kvMemory,
+    kvTypeK: inApp.kvTypeK,
+    kvTypeV: inApp.kvTypeV,
+    flashAttention: inApp.flashAttn,
+    ...(inApp.batchSize > 0 ? { batchSize: inApp.batchSize } : {}),
+    repack: inApp.repack,
+    ...(profile ? sdkDraft(profile) : {}),
+    ...(args.length > 0 ? { args } : {}),
+  }
+}
+
+/** Flags of a profile's llama-server launch (profileToArgs) that an in-app load sets another way, each with its one
+ *  value: the context (the load's contextSize), where the layers run (the app's mode and GPU layers: the engine refuses
+ *  device flags), and the in-app group's cache types, flash attention and batch, whose defaults are the phone's own
+ *  rather than the llama-server profile's Android ones (a q4_0 cache puts OpenCL's attention on the CPU on Mali). */
+const SET_BY_THE_IN_APP_LOAD: ReadonlySet<string> = new Set([
+  '-c', '-ngl', '--split-mode', '--tensor-split', '--main-gpu',
+  '--cache-type-k', '--cache-type-v', '--flash-attn', '--batch-size', '--ubatch-size',
+])
+
+/** The speculative-decoding flags of a profile's launch, each with its one value: a DFlash draft is the in-app group's
+ *  (sdkDraft: its own tokens per step, 4 by default, where the llama-server profile's 16 is slower on a phone). */
+const SPECULATIVE_FLAGS: ReadonlySet<string> = new Set([
+  '--spec-type', '--model-draft', '--spec-draft-model', '--mtp-head',
+  '--draft-max', '--spec-draft-n-max', '--draft-min', '--spec-draft-n-min',
+])
+
+/** The llama-server flags of an in-app llama.cpp load: what profileToArgs made for this engine (its flags and value
+ *  lists come from the engine's own --help, so they fit the llama.cpp the app ships), less what the load sets another
+ *  way (SET_BY_THE_IN_APP_LOAD; an automatic thread count, which is left to llama.cpp as a llama-server run without -t
+ *  would; a DFlash draft's flags), then the user's own extra arguments, as typed. */
+export function sdkLlamaArgs(opts: StartOpts): string[] {
+  const profile = opts.profile
+  const own = profile?.extraArgs ?? []
+  const ownAtEnd = own.length > 0 && opts.extraArgs.length >= own.length &&
+    own.every((arg, i) => opts.extraArgs[opts.extraArgs.length - own.length + i] === arg)
+  const built = ownAtEnd ? opts.extraArgs.slice(0, opts.extraArgs.length - own.length) : opts.extraArgs
+  const dropped = (flag: string): boolean =>
+    SET_BY_THE_IN_APP_LOAD.has(flag) ||
+    (flag === '--threads' && !((profile?.threads ?? 0) > 0)) ||
+    (profile?.speculative === 'dflash' && SPECULATIVE_FLAGS.has(flag))
+  const kept: string[] = []
+  for (let i = 0; i < built.length; i++) {
+    if (dropped(built[i])) {
+      i++ // and its value
+      continue
+    }
+    kept.push(built[i])
+  }
+  return ownAtEnd ? [...kept, ...own] : kept
+}
+
+/** The in-app engine runs DFlash-family drafts only. The profile's draft window sets the tokens per step (the engine's
+ *  default is 4, and it never goes past the draft's block). */
+function sdkDraft(profile: LoadProfile): Pick<SdkLlamaSettings, 'draftModel' | 'draftMax'> {
+  if (profile.speculative !== 'dflash' || !profile.draftModelPath) return {}
+  const max = profile.draftMax
+  return {
+    draftModel: profile.draftModelPath,
+    ...(typeof max === 'number' && Number.isInteger(max) && max > 0 ? { draftMax: max } : {}),
+  }
+}
+
+/** The launch lines of an attached engine's log: the llama-server flags an in-app llama.cpp load sent, or the launch
+ *  settings another in-app engine does not apply. */
+function attachedLaunchLines(opts: StartOpts): string[] {
+  if (loadsOnSdkLlama(opts)) {
+    const args = sdkLlamaArgs(opts)
+    return args.length > 0 ? [`[turbollm] llama-server options: ${args.join(' ')}`] : []
+  }
   if (opts.extraArgs.length === 0) return []
   return [`[turbollm] The in-app engine ignores these launch settings: ${opts.extraArgs.join(' ')}`]
+}
+
+/** The model's load notes, for the engine log. */
+function loadNotes(loaded: SdkLoadedModel): string[] {
+  return (loaded.notes ?? []).filter((note) => typeof note === 'string' && note !== '').map((note) => `[turbollm] ${note}`)
 }
 
 function withLoadedContext(opts: StartOpts, contextSize: number | undefined): StartOpts {
@@ -1329,8 +1447,8 @@ export const loadTiming = {
   now: (): number => Date.now(),
   sleep: (ms: number): Promise<void> => sleep(ms),
   probe: (port: number): Promise<ProbeResult> => probeHealth(port),
-  audioInput: (port: number): Promise<boolean | null> => probeAudioInput(port),
-  audioOutput: (port: number): Promise<boolean | null> => probeAudioOutput(port),
+  audioInput: (at: EngineEndpoint): Promise<boolean | null> => probeAudioInput(at),
+  audioOutput: (at: EngineEndpoint): Promise<boolean | null> => probeAudioOutput(at),
   processActivity: (pid: number): number | null => readProcessActivity(pid),
   pollMs: 500,
 }

@@ -12,6 +12,9 @@ export interface SdkEngineInfo {
   backends: Array<'cpu' | 'gpu'>
   available: boolean
   reason?: string
+  /** What llama-server prints for --version and --help, for an engine that runs llama-server's own engine: the
+   *  options its loads take (the SDK's `llama.args`), read with the same parser as a llama-server binary's. */
+  llamaServerHelp?: string
 }
 
 const SDK_ENGINES_PATH = '/sdk/v1/engines'
@@ -52,14 +55,19 @@ function engineInfo(entry: unknown): SdkEngineInfo | undefined {
   const formats = stringsIn(entry.formats, KNOWN_FORMATS) as ModelFormat[]
   if (formats.length === 0) return undefined
   const backends = stringsIn(entry.backends, KNOWN_BACKENDS) as Array<'cpu' | 'gpu'>
-  const { id, name, kind, available, reason } = entry
-  return { id, name, kind, formats, backends, available, ...(typeof reason === 'string' ? { reason } : {}) }
+  const { id, name, kind, available, reason, llamaServerHelp } = entry
+  return {
+    id, name, kind, formats, backends, available,
+    ...(typeof reason === 'string' ? { reason } : {}),
+    ...(typeof llamaServerHelp === 'string' && llamaServerHelp !== '' ? { llamaServerHelp } : {}),
+  }
 }
 
-type EngineEntry = Omit<SdkEngineInfo, 'formats' | 'backends' | 'reason'> & {
+type EngineEntry = Omit<SdkEngineInfo, 'formats' | 'backends' | 'reason' | 'llamaServerHelp'> & {
   formats?: unknown
   backends?: unknown
   reason?: unknown
+  llamaServerHelp?: unknown
 }
 
 function isEngineEntry(entry: unknown): entry is EngineEntry {

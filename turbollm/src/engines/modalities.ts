@@ -26,10 +26,20 @@ export function audioInputFromProps(props: unknown): boolean | null {
   return audio === true
 }
 
-/** Whether the model the engine on `port` has loaded takes audio input; null when the engine does not say. */
-export async function probeAudioInput(port: number, fetchImpl: typeof fetch = fetch): Promise<boolean | null> {
+/** Where a running llama-server answers: a spawned one's loopback port, or the in-app engine's base URL with the
+ *  headers its requests need (the SDK's bearer), which passes llama-server's paths through to it. */
+export type EngineEndpoint = number | { baseUrl: string; headers: Record<string, string> }
+
+function endpointFetch(at: EngineEndpoint, path: string, fetchImpl: typeof fetch): Promise<Response> {
+  const signal = AbortSignal.timeout(PROPS_TIMEOUT_MS)
+  if (typeof at === 'number') return fetchImpl(`http://127.0.0.1:${at}${path}`, { signal })
+  return fetchImpl(`${at.baseUrl}${path}`, { headers: at.headers, signal })
+}
+
+/** Whether the model the engine at `at` has loaded takes audio input; null when the engine does not say. */
+export async function probeAudioInput(at: EngineEndpoint, fetchImpl: typeof fetch = fetch): Promise<boolean | null> {
   try {
-    const res = await fetchImpl(`http://127.0.0.1:${port}/props`, { signal: AbortSignal.timeout(PROPS_TIMEOUT_MS) })
+    const res = await endpointFetch(at, '/props', fetchImpl)
     if (!res.ok) {
       await res.body?.cancel()
       return null
@@ -56,10 +66,11 @@ export function audioOutputFromModels(body: unknown): boolean | null {
   return out.includes('text') && out.includes('audio')
 }
 
-/** Whether the model the engine on `port` has loaded answers aloud; null when the engine does not say. */
-export async function probeAudioOutput(port: number, fetchImpl: typeof fetch = fetch): Promise<boolean | null> {
+/** Whether the model the engine at `at` has loaded answers aloud; null when the engine does not say. The in-app
+ *  engine is asked at llama-server's `/models`, the same handler as `/v1/models`, which the SDK answers itself. */
+export async function probeAudioOutput(at: EngineEndpoint, fetchImpl: typeof fetch = fetch): Promise<boolean | null> {
   try {
-    const res = await fetchImpl(`http://127.0.0.1:${port}/v1/models`, { signal: AbortSignal.timeout(PROPS_TIMEOUT_MS) })
+    const res = await endpointFetch(at, typeof at === 'number' ? '/v1/models' : '/models', fetchImpl)
     if (!res.ok) {
       await res.body?.cancel()
       return null

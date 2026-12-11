@@ -14,7 +14,7 @@ import { clampMaxTokens } from '../config/config'
 import { GATEWAY_MAX_BODY_MB } from '../config/config-bounds'
 import {
   applyEngineTokenLimit, EMBEDDINGS_UNAVAILABLE, engineModelAlias, engineWithholdsEmbeddings, engineWithholdsTools,
-  engineWithholdsVision, shapeForEngine, VISION_UNAVAILABLE,
+  engineWithholdsVision, requestKind, shapeForEngine, TURBOLLM_SDK_KIND, VISION_UNAVAILABLE,
 } from '../engines/compat'
 import { litertLmForcedToolChoiceError, litertLmUnappliedParameters, shapeLitertLmRequest } from '../engines/litert-lm-request'
 import { unlistedForLoading } from '../engines/registry'
@@ -46,7 +46,7 @@ import {
   serverToolMessage,
   serverToolSseEvents,
 } from './server-tools'
-import { servingEngineKind } from '../engines/serving'
+import { servingEngineKind, servingRequestKind } from '../engines/serving'
 import { engineRequestHeaders } from '../engines/engine-headers'
 import { redactLocalPaths } from '../util/redact-paths'
 
@@ -130,7 +130,7 @@ const EMBEDDINGS_REFUSAL = { message: EMBEDDINGS_UNAVAILABLE, permanent: true }
  *  load starts on, withholds them, and the request names no model already running in a pool slot (which keeps its own
  *  engine). Asked before route(), so the request loads and evicts nothing. A linked machine's id is left to route(). */
 function embeddingsWithheldBeforeRouting(d: Deps, requestedModel: string): boolean {
-  if (!engineWithholdsEmbeddings(d.registry.active()?.kind ?? '')) return false
+  if (!engineWithholdsEmbeddings(requestKind(d.registry.active()))) return false
   if (d.modelRouter.resolveRemoteTarget(requestedModel)) return false
   return !runsInPoolSlot(d, requestedModel)
 }
@@ -478,6 +478,7 @@ export function registerGateway(app: Hono, d: Deps, opts: GatewayOptions = {}): 
     } else {
       // Shaped for the engine the router actually sent this to: a pool slot's, else the primary's.
       const localKind = routeResult.engineKind ?? servingEngineKind(d)
+      const localRequests = routeResult.requestKind ?? routeResult.engineKind ?? servingRequestKind(d)
       const oaiAlias = engineModelAlias(localKind, routeResult.modelPath ?? d.manager.currentOpts()?.modelPath)
       if (oaiAlias) (oaiBody as Record<string, unknown>).model = oaiAlias
       // LiteRT-LM reads thinking as a top-level reasoning_effort (shapeForEngine). Claude Code's {type:'adaptive'} (its
@@ -494,7 +495,7 @@ export function registerGateway(app: Hono, d: Deps, opts: GatewayOptions = {}): 
         }
       }
       // mapToOpenAI emits `max_tokens`, which LiteRT-LM ignores (see applyEngineTokenLimit).
-      shapeForEngine(localKind, oaiBody as Record<string, unknown>)
+      shapeForEngine(localRequests, oaiBody as Record<string, unknown>)
       // A forced tool call (tool_choice any or a named tool) LiteRT-LM cannot make: refused as its Android server does.
       const forced = localKind === 'litert-lm' ? litertLmForcedToolChoiceError(oaiBody as Record<string, unknown>) : undefined
       if (forced) return c.json({ type: 'error', error: { type: 'invalid_request_error', message: forced } }, 400)
@@ -923,12 +924,13 @@ export function registerGateway(app: Hono, d: Deps, opts: GatewayOptions = {}): 
       .join('\n')
     const estimate = Math.ceil(promptText.length / 3.5)
 
-    // The in-app SDK engine serves no /tokenize in this version, so its count is the estimate.
-    if (target && servingEngineKind(d) !== 'turbollm-sdk') {
+    // The in-app LiteRT-LM engine serves no /tokenize, so its count is the estimate; the in-app llama.cpp engine
+    // serves llama-server's (requestKind), behind the SDK's bearer.
+    if (target && servingRequestKind(d) !== TURBOLLM_SDK_KIND) {
       try {
         const r = await fetch(`${target}/tokenize`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: engineRequestHeaders(servingEngineKind(d), new Headers({ 'Content-Type': 'application/json' })),
           body: JSON.stringify({ content: promptText }),
           signal: AbortSignal.timeout(5000),
         })
@@ -1187,7 +1189,7 @@ export async function gatewayV1Handler(c: Context, d: Deps, opts: GatewayV1Optio
   const serving = servingEngine(d, routeResult)
   // The primary can still run on the SDK after another engine was made active: routed there without a load, the SDK
   // would answer an empty 404.
-  if (isEmbeddings && !remote && engineWithholdsEmbeddings(routeResult.engineKind ?? servingEngineKind(d))) {
+  if (isEmbeddings && !remote && engineWithholdsEmbeddings(routeResult.requestKind ?? routeResult.engineKind ?? servingRequestKind(d))) {
     return modelNotLoaded(c, EMBEDDINGS_REFUSAL)
   }
 
@@ -1318,13 +1320,14 @@ export async function gatewayV1Handler(c: Context, d: Deps, opts: GatewayV1Optio
       // kind says nothing about a Turbo Link host's engine, which shapes the request itself.
       // Both shaped for the engine the router actually sent this to: a pool slot's (see RouteResult), else the primary's.
       const localKind = routeResult.engineKind ?? servingEngineKind(d)
+      const localRequests = routeResult.requestKind ?? routeResult.engineKind ?? servingRequestKind(d)
       if (parsedBody && !remote) applyEngineTokenLimit(localKind, parsedBody)
       // A Turbo Link peer chose tools and images by its own engine, not this one (G-5).
       if (parsedBody && opts.origin === 'link') {
-        if (engineWithholdsVision(localKind) && carriesImage(parsedBody)) {
+        if (engineWithholdsVision(localRequests) && carriesImage(parsedBody)) {
           return c.json({ error: { message: VISION_UNAVAILABLE, type: 'invalid_request_error', code: 'vision_unavailable' } }, 400)
         }
-        if (engineWithholdsTools(localKind)) withholdTools(parsedBody)
+        if (engineWithholdsTools(localRequests)) withholdTools(parsedBody)
       }
       // LiteRT-LM reads the OpenAI-standard top-level reasoning_effort itself, every OpenAI value being one it takes
       // (none/minimal/low/medium/high/xhigh): a client's own is kept as it is, not parsed through the shared aliases

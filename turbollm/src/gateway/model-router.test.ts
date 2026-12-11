@@ -935,7 +935,7 @@ test('route: a pool slot is described by its OWN engine, so the gateway does not
   const r = routingRouter({ models: [ALPHA, BETA], primary: primaryHolding('alpha-key'), slots: [{ manager, modelKey: 'beta-key', lastUsedMs: 0 }] })
 
   assert.deepEqual(await r.route('Beta'), {
-    target: BETA_SLOT_TARGET, manager, engineKind: 'litert-lm', modelPath: '/models/beta.litertlm', modelName: 'Beta',
+    target: BETA_SLOT_TARGET, manager, engineKind: 'litert-lm', requestKind: 'litert-lm', modelPath: '/models/beta.litertlm', modelName: 'Beta',
   })
   assert.deepEqual(await r.route('Alpha Model'), { target: PRIMARY_TARGET }, 'the primary is left to the gateway, as before')
 })
@@ -1408,7 +1408,7 @@ test('an embedding model on the TurboLLM SDK engine is refused for good, and not
     assert.deepEqual(routed, {
       status: 503,
       permanent: true,
-      message: 'The TurboLLM SDK engine runs one chat model at a time and has no embeddings in this version.',
+      message: 'The in-app LiteRT-LM engine has no embeddings. Switch to llama.cpp (CPU) in Engines and load a GGUF embedding model.',
     })
   }
   assert.deepEqual(primary.loads, [])

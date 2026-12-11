@@ -3,6 +3,7 @@
 // has to be shaped for that engine (for LiteRT-LM, the model path in `model` and max_completion_tokens).
 import type { Engine } from '../config/config'
 import type { Deps } from '../deps'
+import { requestKind } from './compat'
 
 /** The engine the running (or starting) model was launched on, else the active one. */
 export function servingEngine(d: Pick<Deps, 'registry' | 'manager'>): Engine | null {
@@ -12,6 +13,11 @@ export function servingEngine(d: Pick<Deps, 'registry' | 'manager'>): Engine | n
 /** The kind of {@link servingEngine}, '' when there is none. */
 export function servingEngineKind(d: Pick<Deps, 'registry' | 'manager'>): string {
   return servingEngine(d)?.kind ?? ''
+}
+
+/** The kind whose request rules apply to {@link servingEngine} (compat.ts requestKind), '' when there is none. */
+export function servingRequestKind(d: Pick<Deps, 'registry' | 'manager'>): string {
+  return requestKind(servingEngine(d))
 }
 
 type EngineUseDeps = {

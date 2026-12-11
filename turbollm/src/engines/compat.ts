@@ -239,8 +239,30 @@ export function engineRejectsAudioModel(engineKind: string): boolean {
 /** The Android app's in-app engine (the TurboLLM SDK), reached over HTTP rather than spawned. */
 export const TURBOLLM_SDK_KIND = 'turbollm-sdk'
 
-/** True when requests to `engineKind` must go without tools, tool_choice and a non-text response_format: the SDK
- *  refuses them with a 400 in this version, so every in-app agent turn would fail (ADR-447 point 7's precedent). */
+/** The SDK engine kind (`sdkEngine.kind`) of the in-app llama.cpp engine. */
+export const SDK_LLAMA_ENGINE = 'llama.cpp'
+
+/** True on an in-app SDK row whose engine is llama.cpp: it runs llama-server's own engine inside the app and answers
+ *  llama-server's API as sent. The M1 legacy row (no sdkEngine) is not: it also serves LiteRT-LM bundles. */
+export function isSdkLlamaRow(engine: Pick<Engine, 'kind' | 'sdkEngine'> | null | undefined): boolean {
+  return !!engine && isSdkRow(engine) && engine.sdkEngine?.kind === SDK_LLAMA_ENGINE
+}
+
+/**
+ * The engine kind whose request rules apply to a request sent to `engine` (the engineWithholds… rules, shapeForEngine,
+ * the response_format rule): its own kind, except an in-app llama.cpp row ({@link isSdkLlamaRow}), which takes
+ * llama-server's requests, so it follows 'llama-server''s rules: tools, images (with a projector), embeddings, any
+ * number of stop strings. Its transport stays its kind's: the SDK bearer (engineRequestHeaders), the attached start,
+ * one model at a time (engineHoldsOneModel), the model named by path (engineModelAlias). '' for no engine.
+ */
+export function requestKind(engine: Pick<Engine, 'kind' | 'sdkEngine'> | null | undefined): string {
+  if (!engine) return ''
+  return isSdkLlamaRow(engine) ? 'llama-server' : engine.kind
+}
+
+/** True when requests to `engineKind` must go without tools, tool_choice and a non-text response_format: the SDK's
+ *  LiteRT-LM engine refuses them with a 400, so every in-app agent turn would fail (ADR-447 point 7's precedent). Ask
+ *  it about {@link requestKind}: the in-app llama.cpp engine takes them, as llama-server does. */
 export function engineWithholdsTools(engineKind: string): boolean {
   return engineKind === TURBOLLM_SDK_KIND
 }
@@ -254,21 +276,22 @@ export function engineTakesReasoningAsField(engineKind: string): boolean {
 }
 
 /** True when `engineKind` cannot read image parts, so an image must be refused or replaced before it is sent. The
- *  SDK has no vision in this version. */
+ *  SDK's LiteRT-LM engine reads none; ask it about {@link requestKind}: the in-app llama.cpp engine reads them with a
+ *  projector, as llama-server does. */
 export function engineWithholdsVision(engineKind: string): boolean {
   return engineKind === TURBOLLM_SDK_KIND
 }
 
 /** True when `engineKind` has no embeddings: the gateway refuses an embeddings request bound for it before routing,
- *  so nothing is loaded or evicted for it, and the router refuses to load an embedding model on it. The SDK has no
- *  embeddings in this version. */
+ *  so nothing is loaded or evicted for it, and the router refuses to load an embedding model on it. The SDK's LiteRT-LM
+ *  engine has none; ask it about {@link requestKind}: the in-app llama.cpp engine serves them, as llama-server does. */
 export function engineWithholdsEmbeddings(engineKind: string): boolean {
   return engineKind === TURBOLLM_SDK_KIND
 }
 
 /** The message of both refusals {@link engineWithholdsEmbeddings} decides: the gateway's (an embeddings request) and
  *  the router's (an embedding model load). */
-export const EMBEDDINGS_UNAVAILABLE = 'The TurboLLM SDK engine runs one chat model at a time and has no embeddings in this version.'
+export const EMBEDDINGS_UNAVAILABLE = 'The in-app LiteRT-LM engine has no embeddings. Switch to llama.cpp (CPU) in Engines and load a GGUF embedding model.'
 
 /** True when `engineKind` loads one model at a time, so a second load replaces the first: the SDK. */
 export function engineHoldsOneModel(engineKind: string): boolean {
@@ -276,7 +299,7 @@ export function engineHoldsOneModel(engineKind: string): boolean {
 }
 
 /** The `vision_unavailable` refusal of an image sent to an engine that {@link engineWithholdsVision}. */
-export const VISION_UNAVAILABLE = 'The in-app engine can\'t read images in this version. Switch to llama.cpp server (CPU) in Engines to use images.'
+export const VISION_UNAVAILABLE = 'The in-app LiteRT-LM engine can\'t read images. Switch to llama.cpp (CPU) in Engines to use images.'
 
 /**
  * The value an OpenAI-compatible request must put in its `model` field for this engine.
@@ -345,12 +368,17 @@ export function engineModelAlias(engineKind: string, modelPath?: string | null):
 export function shapeForEngine<T extends Record<string, unknown>>(engineKind: string, body: T): T {
   applyEngineTokenLimit(engineKind, body)
   if (engineKind === 'litert-lm') shapeLitertLmRequest(body)
-  if (engineKind === TURBOLLM_SDK_KIND) capSdkStopList(body)
+  if (engineKind === TURBOLLM_SDK_KIND) {
+    capSdkStopList(body)
+    // The SDK's LiteRT-LM engine refuses tool_choice (it runs no tools): the empty-answer pass's tool_choice:'none'
+    // failed there with a 400, ending a thinking turn with no answer. With no tools sent, it says nothing anyway.
+    if (body.tools === undefined) delete (body as Record<string, unknown>).tool_choice
+  }
   return body
 }
 
-/** The most stop strings the SDK accepts (OpenAI's own limit). It answers more with a 400, so a thread with five
- *  would fail every turn. */
+/** The most stop strings the SDK's LiteRT-LM engine accepts (OpenAI's own limit). It answers more with a 400, so a
+ *  thread with five would fail every turn. The in-app llama.cpp engine takes any number (requestKind). */
 const SDK_MAX_STOP_STRINGS = 4
 let sdkStopDropLogged = false
 

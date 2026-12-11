@@ -3,7 +3,7 @@
 import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { type ConfigStore, type CustomEngineSource, type Engine, type FlagInfo, type UpdatePolicy, ValueError, findEngine } from '../config/config'
-import { probe, PROBE_FORMAT, type ProbeResult } from './probe'
+import { capabilitiesFromHelp, probe, PROBE_FORMAT, type ProbeResult, versionFromHelp } from './probe'
 import type { ReleaseProvenance } from './release-install'
 import { normRepoUrl, sameRepo } from './build-runner'
 import type { ModelEntry } from '../models/scanner'
@@ -317,6 +317,12 @@ export class Registry {
       row.name = info.name
       row.baseUrl = baseUrl
       row.sdkEngine = { id: info.id, kind: info.kind, formats: [...info.formats], backends: [...info.backends] }
+      // An engine that runs llama-server's own engine reports llama-server's --version and --help: its row then
+      // knows the options and value lists of the llama.cpp the app ships, as a llama-server row learns them by probe.
+      if (info.llamaServerHelp) {
+        row.capabilities = capabilitiesFromHelp(info.llamaServerHelp)
+        row.version = versionFromHelp(info.llamaServerHelp) ?? row.version
+      }
       out = structuredClone(row)
     })
     return out!

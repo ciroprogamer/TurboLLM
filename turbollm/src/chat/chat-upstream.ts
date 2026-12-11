@@ -24,7 +24,7 @@ import { linkHeaders, proxyStream, type RemoteTarget } from '../link/link-proxy'
 import type { Deps } from '../deps'
 import { isTextClassifier } from '../models/text-classifier'
 import { extractParams, summarizeRequest, drainOpenAiSseForLog, requestLogConfig } from '../observability/request-log'
-import { servingEngineKind } from '../engines/serving'
+import { servingEngineKind, servingRequestKind } from '../engines/serving'
 import { engineRequestHeaders } from '../engines/engine-headers'
 
 /** Everything a chat turn needs to know about where it is being generated. */
@@ -46,6 +46,9 @@ export interface ChatUpstream {
   /** The LOCAL active engine's kind, which shapes the outbound body (applyEngineTokenLimit). Ignored
    *  for a remote turn: the host shapes the request for its own engine. */
   engineKind?: string
+  /** The kind whose request rules apply to the local engine (compat.ts requestKind): engineKind's, except an in-app
+   *  llama.cpp row, which takes llama-server's requests. Absent: engineKind's. */
+  requestKind?: string
   /** The model takes audio input, so a voice message may go to it as audio (its `input_audio` parts) rather than as
    *  its transcript. Known only for the local primary engine (the manager's status); a Turbo Link host's model and a
    *  pool slot's are taken not to, and a recording for them is transcribed first. */
@@ -131,6 +134,7 @@ export function resolveChatUpstream(d: Deps, requestedModel?: string): ChatUpstr
       ctxMax: ms.model.ctx ?? DEFAULT_CTX,
       target,
       engineKind,
+      requestKind: servingRequestKind(d),
       ...(ms.model.audio === true ? { hearsAudio: true } : {}),
       ...(ms.model.audioOut === true ? { speaksAudio: true as const } : {}),
     },
@@ -144,7 +148,7 @@ export function resolveChatUpstream(d: Deps, requestedModel?: string): ChatUpstr
  *  drift apart (v1.14.5 review, review C-2). */
 function shapeForLocalEngine(upstream: ChatUpstream, body: unknown): unknown {
   if (upstream.remote || !body || typeof body !== 'object' || Array.isArray(body)) return body
-  return shapeForEngine(upstream.engineKind ?? '', { ...(body as Record<string, unknown>) })
+  return shapeForEngine(upstream.requestKind ?? upstream.engineKind ?? '', { ...(body as Record<string, unknown>) })
 }
 
 /** The ONE outbound chat-completions call, local engine or linked host.

@@ -23,3 +23,9 @@ export function engineRequestHeaders(
   if (token) headers.set('authorization', `Bearer ${token}`)
   return headers
 }
+
+/** {@link engineRequestHeaders} as a plain object, for a client that takes one (a WebSocket's handshake): the in-app
+ *  engine's bearer, and nothing for any other engine. */
+export function engineHeaders(engineKind: string, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  return Object.fromEntries(engineRequestHeaders(engineKind, new Headers(), env).entries())
+}

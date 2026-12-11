@@ -147,7 +147,7 @@ for (const [label, body] of [
       assert.equal(res.status, 503)
       assert.equal(res.headers.get('x-should-retry'), 'false')
       const { error } = (await res.json()) as { error: { message: string; code: string } }
-      assert.equal(error.message, 'The TurboLLM SDK engine runs one chat model at a time and has no embeddings in this version.')
+      assert.equal(error.message, 'The in-app LiteRT-LM engine has no embeddings. Switch to llama.cpp (CPU) in Engines and load a GGUF embedding model.')
       assert.equal(error.code, 'model_not_loaded')
     })
   })
@@ -207,7 +207,7 @@ test('POST /v1/embeddings naming an unloaded chat model on the SDK engine keeps 
     })
     assert.equal(res.status, 503)
     const { error } = (await res.json()) as { error: { message: string } }
-    assert.equal(error.message, 'The TurboLLM SDK engine runs one chat model at a time and has no embeddings in this version.')
+    assert.equal(error.message, 'The in-app LiteRT-LM engine has no embeddings. Switch to llama.cpp (CPU) in Engines and load a GGUF embedding model.')
     assert.equal(calls.length, 0)
   })
   assert.deepEqual(loads, [], 'model-b was never loaded')

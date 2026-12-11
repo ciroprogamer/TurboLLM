@@ -44,11 +44,11 @@ import { LITERT_LM_RESEARCH_NOTE, litertLmIgnoredFieldsNote, litertLmSamplingNot
 import { getSysInfo } from '../sysinfo/sysinfo'
 import { noteLocalActivity } from '../link/host-idle'
 import { callChatUpstream, type ChatUpstream } from './chat-upstream'
-import { servingEngine, servingEngineKind } from '../engines/serving'
+import { servingEngine, servingEngineKind, servingRequestKind } from '../engines/serving'
 import type { SandboxTurn } from '../sandbox/run-python'
 
 /** Said once per turn when the in-app SDK engine is sent none of the turn's tools (ADR-447 point 7). */
-const SDK_TOOLS_WITHHELD_NOTE = 'The in-app engine does not run tools, so the tools were not sent.'
+const SDK_TOOLS_WITHHELD_NOTE = 'The in-app LiteRT-LM engine does not run tools, so the tools were not sent.'
 
 /** The reply as it stands mid-turn: what a progress save writes. */
 export interface ReplySnapshot {
@@ -262,6 +262,9 @@ export async function runGenerationCore<S = never>(d: Deps, turn: GenerationTurn
   // The engine serving THIS upstream: a routine's pool slot names its own, which is not the primary's. A remote
   // upstream names none and reads the primary's, as it always has (the host shapes for its own engine).
   const engineKind = upstream.engineKind ?? servingEngineKind(d)
+  // The request rules (tools, images) of the engine this turn reaches: its kind's, but llama-server's for the in-app
+  // llama.cpp engine (compat.ts requestKind).
+  const requestRules = upstream.requestKind ?? upstream.engineKind ?? servingRequestKind(d)
   // The caller's own mapped sampling (GenerationTurn.engineSampling), or the conversation's, mapped here.
   let samplingOverride: Record<string, unknown> = {}
   let stopStrings: string[] | undefined
@@ -403,6 +406,9 @@ export async function runGenerationCore<S = never>(d: Deps, turn: GenerationTurn
   // Stats from the final (non-tool) round
   const requestStart = Date.now()
   let ttftMs = 0
+  // To the first streamed token, reasoning or answer: where a reply's generation starts. `ttftMs` waits for the answer,
+  // so on a thinking reply it also holds the whole of the thinking.
+  let firstTokenMs = 0
   let thinkStart = 0
   let thinkEnd = 0
   let finalUsage: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } } = {}
@@ -566,10 +572,10 @@ export async function runGenerationCore<S = never>(d: Deps, turn: GenerationTurn
         roundTools = pick.tools
         if (pick.note) await noteOnce(pick.note)
       }
-      // The in-app SDK engine refuses a request's tools (ADR-447 point 7), so a local turn there goes without them, on
-      // every engine-facing path (chat, routine, public API), and the turn says so once. A turn to a Turbo Link host
+      // The in-app LiteRT-LM engine refuses a request's tools (ADR-447 point 7), so a local turn there goes without them,
+      // on every engine-facing path (chat, routine, public API), and the turn says so once. A turn to a Turbo Link host
       // keeps them: the host's engine runs them, whatever this machine's engine is (G-6).
-      const localWithholdsTools = engineWithholdsTools(engineKind) && !upstream.remote
+      const localWithholdsTools = engineWithholdsTools(requestRules) && !upstream.remote
       if (localWithholdsTools && roundTools.length > 0) await noteOnce(SDK_TOOLS_WITHHELD_NOTE)
       const toolsSupported = (loop.toolsOnEveryEngine || (engineKind !== 'vllm' && engineKind !== 'sglang')) && !localWithholdsTools && roundTools.length > 0
       if (toolsSupported) reqBody.tools = roundTools
@@ -722,6 +728,7 @@ export async function runGenerationCore<S = never>(d: Deps, turn: GenerationTurn
             if (rc) {
               if (!thinkStart) thinkStart = Date.now()
               thinkEnd = Date.now()
+              if (!firstTokenMs) firstTokenMs = Date.now() - requestStart
               fullReasoning += rc
               replyChanged('text')
               await emit({ event: 'reasoning', data: { delta: rc } })
@@ -738,6 +745,7 @@ export async function runGenerationCore<S = never>(d: Deps, turn: GenerationTurn
               if (ev.type === 'reasoning') {
                 if (!thinkStart) thinkStart = Date.now()
                 thinkEnd = Date.now()
+                if (!firstTokenMs) firstTokenMs = Date.now() - requestStart
                 fullReasoning += ev.text
                 replyChanged('text')
                 await emit({ event: 'reasoning', data: { delta: ev.text } })
@@ -745,6 +753,7 @@ export async function runGenerationCore<S = never>(d: Deps, turn: GenerationTurn
                 fullContent += ev.text
                 roundContent += ev.text
                 if (!ttftMs) ttftMs = Date.now() - requestStart
+                if (!firstTokenMs) firstTokenMs = ttftMs
                 liveOut++
                 if (localAccounting) d.manager.setLiveGen({ phase: 'gen', pct: 0, outputTokens: liveOut })
                 replyChanged('text')
@@ -1052,6 +1061,7 @@ export async function runGenerationCore<S = never>(d: Deps, turn: GenerationTurn
             const delta = choices[0].delta ?? {}
             const rc = (delta.reasoning_content ?? delta.reasoning) as string | undefined
             if (rc) {
+              if (!firstTokenMs) firstTokenMs = Date.now() - requestStart
               fullReasoning += rc
               replyChanged('text')
               await emit({ event: 'reasoning', data: { delta: rc } })
@@ -1064,12 +1074,14 @@ export async function runGenerationCore<S = never>(d: Deps, turn: GenerationTurn
             pendingParse = parseState
             for (const ev of parseEvents) {
               if (ev.type === 'reasoning') {
+                if (!firstTokenMs) firstTokenMs = Date.now() - requestStart
                 fullReasoning += ev.text
                 replyChanged('text')
                 await emit({ event: 'reasoning', data: { delta: ev.text } })
               } else {
                 fullContent += ev.text
                 if (!ttftMs) ttftMs = Date.now() - requestStart
+                if (!firstTokenMs) firstTokenMs = ttftMs
                 liveOut++
                 if (localAccounting) d.manager.setLiveGen({ phase: 'gen', pct: 0, outputTokens: liveOut })
                 replyChanged('text')
@@ -1194,19 +1206,29 @@ export async function runGenerationCore<S = never>(d: Deps, turn: GenerationTurn
     stats.genMs        = finalTimings.predicted_ms
     stats.tps          = finalTimings.predicted_per_second
     stats.cachedTokens = cachedExplicit ?? Math.max(0, (fullPrompt || processed) - processed)
+    // A draft model's share: llama-server and the in-app llama.cpp engine report them when speculative decoding ran.
+    if ((finalTimings.draft_n ?? 0) > 0) {
+      stats.draftTokens   = finalTimings.draft_n
+      stats.draftAccepted = finalTimings.draft_n_accepted ?? 0
+    }
   } else {
     // No final timings — the interrupted/failed case. `fullPrompt` is 0 here whenever the usage
     // chunk never landed, which is precisely when the streamed prompt total has to stand in.
     stats.promptTokens = promptTokensFallback
     stats.genTokens    = genTokensFallback
-    stats.genMs        = totalMs - ttftMs
+    // The generated tokens count the reasoning too, so on a single-round turn generation is timed from the first token
+    // of either: from the answer's first, a thinking reply's speed came out several times too high (1068 tokens over
+    // the 14 s after 22 s of thinking: 76.7 tok/s for a reply streamed at 15). With tool calls the first token can sit
+    // in an earlier round, before tools ran, so the answer's first stays.
+    const genStartMs = allToolCalls.length === 0 && firstTokenMs ? firstTokenMs : ttftMs
+    stats.genMs        = totalMs - genStartMs
     stats.tps          = stats.genMs > 0 ? Math.round((stats.genTokens / stats.genMs) * 1000 * 10) / 10 : 0
     stats.cachedTokens = cachedExplicit ?? 0
-    // LiteRT-LM sends token counts but no timings, so derive prefill from TTFT. Only for a single-round turn: with tool
-    // calls, `ttftMs` spans earlier rounds too and would understate the speed. Only for the LOCAL engine: a Turbo Link
-    // host's engine is not this machine's, and its own stats stand.
+    // LiteRT-LM sends token counts but no timings, so derive prefill from the time to the first token (reasoning or
+    // answer). Only for a single-round turn: with tool calls, it spans earlier rounds too and would understate the
+    // speed. Only for the LOCAL engine: a Turbo Link host's engine is not this machine's, and its own stats stand.
     if (localAccounting && engineKind === 'litert-lm' && allToolCalls.length === 0) {
-      const pf = litertLmPrefillStats(finalUsage.prompt_tokens, ttftMs)
+      const pf = litertLmPrefillStats(finalUsage.prompt_tokens, genStartMs)
       if (pf) {
         stats.promptMs = pf.promptMs
         stats.promptTps = pf.promptTps

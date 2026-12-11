@@ -36,7 +36,7 @@ import type { RunDeps } from './routes.runs.js'
 import { withCurrentDate } from '../chat/chat-compaction.js'
 import { runGenerationCore, type GenerationOutcome, type LoopOptions, type ReplySnapshot } from '../chat/generation-core.js'
 import { engineModelAlias } from '../engines/compat.js'
-import { servingEngineKind } from '../engines/serving'
+import { servingEngineKind, servingRequestKind } from '../engines/serving'
 
 /** Mirrors chat-routes.ts's own MAX_TOOL_ITER / chat-runner.ts's identical constant — a
  *  ceiling, not a target. Ordinary chats finish in 1 round; this only bounds a runaway loop. */
@@ -251,6 +251,7 @@ function localUpstream(d: Deps): ChatUpstream | undefined {
     ctxMax: ms.model.ctx,
     target,
     engineKind,
+    requestKind: servingRequestKind(d),
   }
 }
 

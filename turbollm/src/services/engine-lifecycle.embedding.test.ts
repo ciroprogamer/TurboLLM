@@ -126,3 +126,22 @@ for (const kind of ['embedding', 'laya'] as const) {
     assert.deepEqual(h.primaryLoadCalls, [])
   })
 }
+
+// A speculative-decoding draft only proposes tokens for the model it was made for: the Models screen offers it no Load,
+// and a load that names it (the API, the CLI) is refused with where it is used instead, touching nothing loaded.
+test('loading a draft model is refused, and nothing is started or stopped', async () => {
+  const h = mkDeps([entry({ key: 'dspark', name: 'LFM3 1.7B DSpark', arch: 'dflash', draft: { kind: 'dflash', target: 'LFM3 1.7B', targetRepo: 'LiquidAI/LFM3-1.7B' } })])
+  const res = await app(h.d).request('/start', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ modelKey: 'dspark' }),
+  })
+  assert.equal(res.status, 409)
+  const body = (await res.json()) as { error: { code: string; message: string } }
+  assert.equal(body.error.code, 'draft_model')
+  assert.match(body.error.message, /it speeds up LFM3 1\.7B and can't be loaded on its own/)
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(h.primaryLoadCalls, [])
+  assert.deepEqual(h.loadExplicitCalls, [])
+  assert.deepEqual(h.benchCancelCalls, [])
+})

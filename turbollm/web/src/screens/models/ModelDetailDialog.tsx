@@ -3,13 +3,13 @@ import { ChevronDown, ExternalLink, Gauge, MoreHorizontal, RotateCcw, Save, X, Z
 import { ApiError, downloadBenchLog, track } from '../../lib/api'
 import { useModelLoader } from '../../lib/model-loader'
 import { useBenchActions, useBenchState, useEngines, useModelActions, useModelDetail, useModelPresetMutations, useModelPresets, useModels, useStatus } from '../../lib/queries'
-import type { CardSampling, LoadProfile, ModelPreset, SysGpu, UserSetProfile } from '../../lib/types'
+import type { CardSampling, LoadProfile, ModelEntry, ModelPreset, SysGpu, UserSetProfile } from '../../lib/types'
 import { userSetPayload, userSetView, withUserGroupValue, withUserSet, withUserValue } from '../../lib/user-set-profile'
 import { Input } from '../../components/ui/input'
-import { defaultGpu, defaultLitertLm, defaultVllm } from '../../lib/types'
+import { defaultGpu, defaultInAppLlama, defaultLitertLm, defaultVllm } from '../../lib/types'
 import { loadModeFor } from '../../lib/load-mode'
 import { LAZY_AUTO_THRESHOLD_BYTES, loadsTableIntoRam, locksTableIntoRam, MMAP_LOCKING_LOAD_MODES, MMAP_OFF_LOAD_MODES, turnsMmapOff } from '../../lib/per-layer-embd'
-import { isChatModel } from '../../lib/model-kind'
+import { draftMatchesTarget, isChatModel } from '../../lib/model-kind'
 import { estimateVram, gpuBudgetMb } from '../../lib/vram'
 import { tokenizeExtraArgs } from '../../lib/argv'
 import { Button } from '../../components/ui/button'
@@ -464,6 +464,11 @@ export function ModelDetailDialog({
     setUserSet((u) => withUserGroupValue(u, 'litertLm', k, v))
   }
 
+  const setIL = <K extends keyof NonNullable<LoadProfile['inAppLlama']>>(k: K, v: NonNullable<LoadProfile['inAppLlama']>[K]) => {
+    setDraft((d) => (d ? { ...d, inAppLlama: { ...(d.inAppLlama ?? defaultInAppLlama()), [k]: v } } : d))
+    setUserSet((u) => withUserGroupValue(u, 'inAppLlama', k, v))
+  }
+
   // A preset is a whole configuration: what it set over the automatic profile, not over whatever the
   // dialog held, and only what it set becomes the user's (an earlier build stored presets whole, the
   // defaults of the day included: userSetView reads those as the daemon does).
@@ -493,6 +498,22 @@ export function ModelDetailDialog({
   const isMlxVlm = loadMode === 'mlx-vlm'
   const isVllm = loadMode === 'vllm'
   const isLitertLm = loadMode === 'litert-lm'
+  const isSdkLlama = loadMode === 'sdk-llama'
+  // The in-app llama.cpp engine runs llama-server's own engine, and its row knows that llama.cpp's options from its
+  // --help (as a llama-server row does): it takes llama-server's options, but where the layers run, the cache types,
+  // flash attention, batch and threads are its own group's (the phone's defaults), so those controls are shown once.
+  const speaksLlamaServer = isLlamaCpp || isSdkLlama
+  // A mode the shown engine does not offer reads as Off rather than as a choice the segmented control cannot show.
+  const shownSpecOptions: Array<LoadProfile['speculative']> = specOptions
+  const spec: LoadProfile['speculative'] =
+    draft && shownSpecOptions.includes(draft.speculative) ? draft.speculative : 'off'
+  // A DFlash draft in the library made for this model (lib/model-kind.ts draftMatchesTarget), offered while
+  // speculative decoding is off: one click picks it, nothing is switched on unasked.
+  const matchingDraft = detail
+    ? (modelsQ.data?.models ?? []).find(
+        (m) => m.draft?.kind === 'dflash' && m.format === 'gguf' && m.path !== detail.path && draftMatchesTarget(m, detail),
+      )
+    : undefined
   // The runner requires a free engine (409 otherwise). When this model is loaded,
   // stop it first, then start the sweep once the engine has settled.
   const startBenchRun = () => {
@@ -732,8 +753,116 @@ export function ModelDetailDialog({
               </>
             )}
 
-            {isLlamaCpp && (
+            {isSdkLlama && (() => {
+              const inApp = { ...defaultInAppLlama(), ...(draft.inAppLlama ?? {}) }
+              const allLayers = detail.blockCount > 0 ? detail.blockCount + 1 : 99
+              const sdkKvTypes = ['f16', 'q8_0', 'q4_0']
+              const batch = inApp.batchSize > 0 ? String(inApp.batchSize) : '512'
+              const q4Cache = inApp.kvTypeK === 'q4_0' || inApp.kvTypeV === 'q4_0'
+              return (
+                <>
+                  <div className="rounded-md border border-border bg-panel-2 px-3 py-2.5 text-[12px] text-muted">
+                    The in-app llama.cpp engine runs on the CPU, on the GPU (OpenCL or Vulkan), or as a{' '}
+                    <span className="text-ink">hybrid</span>: the layers stay on the CPU and only the prompt batches go to the
+                    GPU. Auto picks the hybrid on a Mali GPU reached through OpenCL and the CPU everywhere else. A GPU that is
+                    missing or cannot run the model falls back to the CPU; the model's notes say where it ran.
+                  </div>
+                  <Section>
+                    <Row
+                      label="Compute"
+                      hint="Auto: on a Mali GPU (OpenCL), all layers on the GPU for models from about 1B parameters and the hybrid for smaller and MoE models; the CPU elsewhere. CPU: no GPU at all. Hybrid: layers on the CPU, prompt batches on the GPU (faster prompts, same memory). GPU: the layers on the GPU."
+                    >
+                      <Segmented
+                        value={({ auto: 'Auto', cpu: 'CPU', hybrid: 'Hybrid', gpu: 'GPU' } as const)[inApp.mode]}
+                        options={['Auto', 'CPU', 'Hybrid', 'GPU']}
+                        onChange={(v) => { track('models', 'set_in_app_llama_mode'); setIL('mode', v.toLowerCase() as 'auto' | 'cpu' | 'hybrid' | 'gpu') }}
+                      />
+                    </Row>
+                    {inApp.mode !== 'cpu' && (
+                      <Row label="GPU API" hint="Auto takes llama.cpp's default GPU: OpenCL where it offers the GPU, else Vulkan. On Mali, OpenCL suits the hybrid and Vulkan suits full GPU offload.">
+                        <Segmented
+                          value={({ auto: 'Auto', opencl: 'OpenCL', vulkan: 'Vulkan' } as const)[inApp.gpuApi]}
+                          options={['Auto', 'OpenCL', 'Vulkan']}
+                          onChange={(v) => setIL('gpuApi', v.toLowerCase() as 'auto' | 'opencl' | 'vulkan')}
+                        />
+                      </Row>
+                    )}
+                    {inApp.mode === 'gpu' && (
+                      <Slider
+                        label="GPU layers"
+                        hint={`Layers on the GPU; the rest stay on the CPU. ${detail.blockCount > 0 ? `${allLayers} total layers.` : ''}`}
+                        value={inApp.gpuLayers > 0 ? Math.min(inApp.gpuLayers, allLayers) : allLayers}
+                        min={1}
+                        max={allLayers}
+                        step={1}
+                        onChange={(v) => setIL('gpuLayers', v >= allLayers ? 0 : v)}
+                        fmt={(v) => (v >= allLayers ? 'All' : String(v))}
+                      />
+                    )}
+                    <Slider label="Context length" hint="Tokens of history the model can use." value={draft.ctx} min={512} max={Math.max(512, detail.nativeCtx || 8192)} step={512} onChange={(v) => set('ctx', v)} fmt={(v) => v.toLocaleString()} />
+                    <Slider
+                      label="CPU threads"
+                      hint={draft.threads === 0 ? "Auto — llama.cpp's own count, which leaves out a phone's slowest cores." : `${draft.threads} of ${detail.cores || '?'} cores.`}
+                      value={draft.threads}
+                      min={0}
+                      max={Math.max(1, detail.cores || 16)}
+                      step={1}
+                      onChange={(v) => set('threads', v)}
+                      fmt={(v) => (v === 0 ? 'Auto' : String(v))}
+                    />
+                    <Row
+                      label="KV cache memory"
+                      hint="Default: llama.cpp's choice (grows with the context on a GPU, claimed whole at load on the CPU). Grow: grows with the context everywhere, so a long context costs memory only once it is used. Full at load: claimed whole at load, so running out of memory shows at load, not mid-reply."
+                    >
+                      <Segmented
+                        value={({ default: 'Default', grow: 'Grow', full: 'Full at load' } as const)[inApp.kvMemory]}
+                        options={['Default', 'Grow', 'Full at load']}
+                        onChange={(v) => setIL('kvMemory', ({ Default: 'default', Grow: 'grow', 'Full at load': 'full' } as const)[v as 'Default' | 'Grow' | 'Full at load'])}
+                      />
+                    </Row>
+                    <Row label="K cache type" hint="f16 is the fastest. q8_0 halves the cache's memory and speeds up long contexts; q4_0 quarters it but is slower.">
+                      <Select value={inApp.kvTypeK} options={sdkKvTypes} onChange={(v) => setIL('kvTypeK', v as 'f16' | 'q8_0' | 'q4_0')} />
+                    </Row>
+                    <Row label="V cache type" hint="A quantized V cache needs Flash attention on or auto.">
+                      <Select value={inApp.kvTypeV} options={sdkKvTypes} onChange={(v) => setIL('kvTypeV', v as 'f16' | 'q8_0' | 'q4_0')} />
+                    </Row>
+                    {q4Cache && inApp.mode !== 'cpu' && (
+                      <p className="text-[11px]" style={{ color: 'var(--warn)' }}>
+                        OpenCL on a Mali GPU runs attention on an f16 or q8_0 cache only: with q4_0 the attention of every layer
+                        goes to the CPU, which makes the GPU and the hybrid slower than the CPU alone. Use q8_0 to save memory.
+                      </p>
+                    )}
+                    <Row label="Flash attention">
+                      <Segmented value={inApp.flashAttn} options={['auto', 'on', 'off']} onChange={(v) => setIL('flashAttn', v as 'auto' | 'on' | 'off')} />
+                    </Row>
+                    {inApp.kvTypeV !== 'f16' && inApp.flashAttn === 'off' && (
+                      <p className="text-[11px]" style={{ color: 'var(--warn)' }}>
+                        V cache is quantized but Flash attention is off — llama.cpp needs Flash attention for a quantized V
+                        cache and refuses to load. Set Flash attention to Auto or On.
+                      </p>
+                    )}
+                    <Row label="Batch size" hint="Prompt tokens per batch. 1024 suits OpenCL (the hybrid and the GPU); larger batches take more memory.">
+                      <Select
+                        value={batch}
+                        options={['256', '512', '1024', '2048']}
+                        labels={{ '512': '512 (default)' }}
+                        onChange={(v) => setIL('batchSize', v === '512' ? 0 : Number(v))}
+                      />
+                    </Row>
+                    <Toggle
+                      label="Repack weights"
+                      hint="Repacks the weights for the CPU's fastest kernels, in memory of their own: faster on the CPU. Off keeps them in the file mapping, which saves memory."
+                      value={inApp.repack}
+                      onChange={(v) => setIL('repack', v)}
+                    />
+                  </Section>
+                </>
+              )
+            })()}
+
+            {speaksLlamaServer && (
             <Section>
+              {isLlamaCpp && (<>
               <Slider label="Context length" hint="Tokens of history the model can use." value={draft.ctx} min={512} max={Math.max(512, detail.nativeCtx || 8192)} step={512} onChange={(v) => set('ctx', v)} fmt={(v) => v.toLocaleString()} />
               {detail.gpu && (
                 <>
@@ -774,6 +903,7 @@ export function ModelDetailDialog({
                   )}
                 </>
               )}
+              </>)}
               <Row label="Context overflow" hint="What to do when the context window fills up.">
                 <Segmented
                   value={draft.contextOverflow}
@@ -786,12 +916,14 @@ export function ModelDetailDialog({
                   <NumberInput value={draft.nKeep} min={0} max={draft.ctx} onChange={(v) => set('nKeep', v)} />
                 </Row>
               )}
+              {isLlamaCpp && (<>
               <Row label="Batch size" hint="--batch-size: logical prompt-processing batch. Larger = faster prefill, more VRAM.">
                 <DefaultableNumberInput value={draft.batchSize} placeholder="2048" min={1} max={65536} step={128} onChange={(v) => set('batchSize', v)} />
               </Row>
               <Row label="Micro-batch size" hint="--ubatch-size: physical micro-batch. Must be ≤ batch size.">
                 <DefaultableNumberInput value={draft.uBatchSize} placeholder="512" min={1} max={65536} step={128} onChange={(v) => set('uBatchSize', v)} />
               </Row>
+              </>)}
             </Section>
             )}
 
@@ -811,11 +943,12 @@ export function ModelDetailDialog({
               </>
             )}
 
-            {isLlamaCpp && (
+            {speaksLlamaServer && (
             <Section>
               <Row label="Parallel requests">
                 <NumberInput value={draft.parallel} min={1} max={16} onChange={(v) => set('parallel', v)} />
               </Row>
+              {isLlamaCpp && (<>
               <Row label="K cache type" hint="turbo* are TurboQuant-fork exclusive.">
                 <Select value={draft.kvTypeK} options={kvTypes} onChange={(v) => set('kvTypeK', v)} />
               </Row>
@@ -838,6 +971,7 @@ export function ModelDetailDialog({
                   onChange={(v) => set('kvOffload', v === 'GPU')}
                 />
               </Row>
+              </>)}
               <Toggle label="Use Jinja chat template" value={draft.useJinja} onChange={(v) => set('useJinja', v)} />
               {draft.useJinja && (
                 <PathField
@@ -880,7 +1014,7 @@ export function ModelDetailDialog({
                     )
                     : <p className="text-[12px] text-faint">LiteRT-LM has no Min P sampling.</p>)
                 : <Slider label="Min P" value={draft.sampling.minP} min={0} max={1} step={0.01} onChange={(v) => setS('minP', v)} fmt={(v) => v.toFixed(2)} />}
-              {isLlamaCpp && (<>
+              {speaksLlamaServer && (<>
               <Slider label="Repeat penalty" hint="Penalise tokens that appeared earlier. 1.0 = off." value={draft.sampling.repeatPenalty} min={1} max={2} step={0.05} onChange={(v) => setS('repeatPenalty', v)} fmt={(v) => v.toFixed(2)} />
               <Slider label="Presence penalty" hint="Flat penalty for any token that appeared. 0 = off." value={draft.sampling.presencePenalty} min={0} max={2} step={0.05} onChange={(v) => setS('presencePenalty', v)} fmt={(v) => v.toFixed(2)} />
               <Slider label="Frequency penalty" hint="Penalty proportional to how often a token appeared. 0 = off." value={draft.sampling.frequencyPenalty} min={0} max={2} step={0.05} onChange={(v) => setS('frequencyPenalty', v)} fmt={(v) => v.toFixed(2)} />
@@ -898,14 +1032,39 @@ export function ModelDetailDialog({
 
             {/* Speculative decoding predicts extra GENERATED tokens per step — meaningless for an
                 embedding model, which never generates a token. */}
-            {isLlamaCpp && !detail.embedding && specOptions.length > 1 && (
+            {speaksLlamaServer && !detail.embedding && shownSpecOptions.length > 1 && (
               <>
                 <SectionTitle>Speculative decoding</SectionTitle>
                 <Section>
-                  <Row label="Mode" hint="Predict extra tokens per step — faster generation.">
-                    <SpecSegmented value={draft.speculative} options={specOptions} onChange={(v) => set('speculative', v)} />
+                  <Row
+                    label="Mode"
+                    hint={
+                      isSdkLlama && spec === 'dflash'
+                        ? 'A DFlash draft proposes several tokens per step and this model checks them at once: faster replies when it guesses well, a little more memory.'
+                        : 'Predict extra tokens per step — faster generation.'
+                    }
+                  >
+                    <SpecSegmented value={spec} options={shownSpecOptions} onChange={(v) => set('speculative', v)} />
                   </Row>
-                  {draft.speculative === 'mtp' && (
+                  {spec === 'off' && matchingDraft && shownSpecOptions.includes('dflash') && (
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-faint">
+                      <span className="min-w-0 truncate">
+                        A DFlash draft for this model is in your library: {matchingDraft.name}.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          track('models', 'use_matching_draft')
+                          set('speculative', 'dflash')
+                          set('draftModelPath', matchingDraft.path)
+                        }}
+                        className="shrink-0 font-medium text-accent hover:underline"
+                      >
+                        Use it
+                      </button>
+                    </div>
+                  )}
+                  {spec === 'mtp' && (
                     <PathField
                       label="MTP head GGUF"
                       hint="Gemma-4 assistant model file."
@@ -914,19 +1073,29 @@ export function ModelDetailDialog({
                       onChange={(v) => set('mtpHeadPath', v)}
                     />
                   )}
-                  {draft.speculative === 'nextn' && (
+                  {spec === 'nextn' && (
                     <p className="text-[11px] text-faint">Uses this model's built-in NextN head — no extra file needed.</p>
                   )}
-                  {(draft.speculative === 'draft' || draft.speculative === 'dflash') && (
+                  {(spec === 'draft' || spec === 'dflash') && (
                     <DraftModelSelect
-                      hint={draft.speculative === 'dflash' ? 'Adaptive DFlash draft model.' : 'A small same-family model.'}
+                      mode={spec}
+                      hint={spec === 'dflash' ? 'Adaptive DFlash draft model.' : 'A small same-family model.'}
                       value={draft.draftModelPath}
                       sourceRepo={detail.sourceRepo}
+                      targetName={detail.name}
                       excludePath={detail.path}
                       onChange={(v) => set('draftModelPath', v)}
                     />
                   )}
-                  {draft.speculative !== 'off' && (
+                  {spec === 'dflash' && isSdkLlama && (
+                    <Row
+                      label="Draft tokens"
+                      hint="Tokens the draft proposes per step, up to its block size. The model checks them all in one batch, so more is not always faster. Default 4."
+                    >
+                      <DefaultableNumberInput value={draft.draftMax} placeholder="4" min={1} max={16} onChange={(v) => set('draftMax', v)} />
+                    </Row>
+                  )}
+                  {spec !== 'off' && !(spec === 'dflash' && isSdkLlama) && (
                     <>
                       <Row label="Max drafts" hint="Tokens the draft head proposes per step before verification (--draft-max). Default 16.">
                         <DefaultableNumberInput value={draft.draftMax} placeholder="16" min={1} max={64} onChange={(v) => set('draftMax', v)} />
@@ -940,13 +1109,14 @@ export function ModelDetailDialog({
               </>
             )}
 
-            {isLlamaCpp && (<>
+            {speaksLlamaServer && (<>
             <button type="button" onClick={() => { track('models', 'toggle_model_advanced_settings'); setAdvanced((a) => !a) }} className="flex items-center gap-1 text-[13px] font-medium text-muted hover:text-ink">
               <ChevronDown size={14} className={advanced ? 'rotate-180 transition-transform' : 'transition-transform'} />
               Advanced
             </button>
             {advanced && (
               <Section>
+                {isLlamaCpp && (
                 <Slider
                   label="CPU threads"
                   hint={
@@ -961,6 +1131,7 @@ export function ModelDetailDialog({
                   onChange={(v) => set('threads', v)}
                   fmt={(v) => (v === 0 ? 'Auto' : String(v))}
                 />
+                )}
                 <Toggle
                   label="Reuse cached prompt"
                   hint="Skips re-processing the unchanged start of a prompt on repeated or continued requests — faster first token. Recommended on."
@@ -969,10 +1140,12 @@ export function ModelDetailDialog({
                 />
                 {detail.vision && <Toggle label="Vision encoder on GPU" value={draft.mmprojGpu} onChange={(v) => set('mmprojGpu', v)} />}
                 {draft.parallel > 1 && <Toggle label="Unified KV across slots" value={draft.kvUnified} onChange={(v) => set('kvUnified', v)} />}
+                {isLlamaCpp && (
                 <Row label="Engine port" hint="Pin this model's engine to a specific port instead of auto-assigning the first free one (8081+). Falls back to auto if taken.">
                   <DefaultableNumberInput value={draft.port || undefined} placeholder="auto" min={1024} max={65535} onChange={(v) => set('port', v)} />
                 </Row>
-                {statusQ.data?.engine.launchCommand && (
+                )}
+                {isLlamaCpp && statusQ.data?.engine.launchCommand && (
                   <Row label="Launch command" hint="The exact command TurboLLM spawned this model with.">
                     <CopyButton text={statusQ.data.engine.launchCommand} label="Copy" size={14} screen="models" />
                   </Row>
@@ -1047,7 +1220,7 @@ export function ModelDetailDialog({
             )}
             </>)}
 
-            {(isLlamaCpp || isVllm || isLitertLm) && (
+            {(speaksLlamaServer || isVllm || isLitertLm) && (
               <>
                 <SectionTitle>Custom flags</SectionTitle>
                 <Section>
@@ -1627,19 +1800,32 @@ function SpecSegmented({ value, options, onChange }: {
  *  escape hatch for the (rarer) cross-repo case. Mirrors RoutineFormFields' model select
  *  (orphan-value fallback included, since a profile can carry a `draftModelPath` for a file
  *  that's since been removed from the library). */
-function DraftModelSelect({ hint, value, onChange, sourceRepo, excludePath }: {
-  hint?: string; value: string; onChange: (v: string) => void; sourceRepo?: string | null; excludePath?: string
+function DraftModelSelect({ mode, hint, value, onChange, sourceRepo, targetName, excludePath }: {
+  mode: 'draft' | 'dflash'
+  hint?: string; value: string; onChange: (v: string) => void; sourceRepo?: string | null; targetName?: string; excludePath?: string
 }) {
   const modelsQ = useModels()
   // Only what llama.cpp can take as a draft: a GGUF chat model the selected engine runs. The list held every scanned
   // model, so it offered a .litertlm bundle, an MLX folder or a Jev/Laya model, hidden everywhere else, and llama.cpp
   // then failed the load on it. Settings' "Show models for every engine" does not reach this list: a draft is passed
   // to llama.cpp as a file it must read, never loaded as a model of its own.
+  //
+  // `draft` takes a small chat model of the same family. DFlash takes a DFlash-family draft (the scanner's `draft` of
+  // kind dflash, which is no chat model) and, as before drafts were recognised, any GGUF chat model: some forks' DFlash
+  // drafts carry their base architecture. A DFlash-family draft is rarely published beside its target
+  // (rasyosef/LFM3-1.7B-DSpark-GGUF drafts for LiquidAI/LFM3-1.7B), so the default scope is the drafts whose own header
+  // names this model, with the files of this model's source repo.
   const library = modelsQ.data?.models ?? []
   const all = library.filter(
-    (m) => m.path !== excludePath && m.format === 'gguf' && m.compatibleWithActiveEngine && !m.embedding && isChatModel(m),
+    (m) =>
+      m.path !== excludePath && m.format === 'gguf' && m.compatibleWithActiveEngine && !m.embedding &&
+      (isChatModel(m) || (mode === 'dflash' && m.draft?.kind === 'dflash')),
   )
-  const sameRepo = sourceRepo ? all.filter((m) => m.sourceRepo === sourceRepo) : []
+  const fromSourceRepo = (m: ModelEntry) => !!sourceRepo && m.sourceRepo === sourceRepo
+  const sameRepo =
+    mode === 'dflash'
+      ? all.filter((m) => draftMatchesTarget(m, { name: targetName, sourceRepo }) || fromSourceRepo(m))
+      : all.filter(fromSourceRepo)
   const [showAll, setShowAll] = useState(false)
   const scoped = sameRepo.length > 0 && !showAll
   const models = scoped ? sameRepo : all
@@ -1658,7 +1844,9 @@ function DraftModelSelect({ hint, value, onChange, sourceRepo, excludePath }: {
         <div className="text-[12px] text-ink">Draft model{hint && <span className="ml-1 text-faint">{hint}</span>}</div>
         {sameRepo.length > 0 && (
           <button type="button" onClick={() => setShowAll((s) => !s)} className="text-[11px] text-faint hover:text-ink">
-            {showAll ? 'Show same-repo only' : 'Show all models'}
+            {mode === 'dflash'
+              ? showAll ? 'Show drafts for this model only' : 'Show all models'
+              : showAll ? 'Show same-repo only' : 'Show all models'}
           </button>
         )}
       </div>
@@ -1675,11 +1863,16 @@ function DraftModelSelect({ hint, value, onChange, sourceRepo, excludePath }: {
           </option>
         ))}
       </select>
-      {scoped && <p className="text-[11px] text-faint">From {sourceRepo} — the source repo usually ships the matching draft.</p>}
+      {scoped && mode === 'draft' && <p className="text-[11px] text-faint">From {sourceRepo} — the source repo usually ships the matching draft.</p>}
+      {scoped && mode === 'dflash' && <p className="text-[11px] text-faint">Drafts made for this model: by their own header, or from {sourceRepo ?? 'its source repo'}.</p>}
       {/* Its placeholder alone read as an empty drop-down. Not the pickers' engine hint: Settings' "Show models for every
           engine" does not reach this list (above). */}
       {modelsQ.data !== undefined && all.length === 0 && (
-        <p className="text-[11px] text-faint">No models found. A draft is a GGUF chat model the selected engine runs.</p>
+        <p className="text-[11px] text-faint">
+          {mode === 'dflash'
+            ? 'No drafts found. Download a DFlash draft made for this model (a GGUF tagged draft-model, such as a DSpark or DFlash repo).'
+            : 'No models found. A draft is a GGUF chat model the selected engine runs.'}
+        </p>
       )}
     </div>
   )

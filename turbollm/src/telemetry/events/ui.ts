@@ -577,6 +577,9 @@ export const UI_ACTIONS = [
   'save_model_settings', 'reset_model_settings', 'dismiss_autotune_result', 'save_autotune_result',
   'cancel_autotune', 'start_autotune', 'reset_model_setting_field', 'set_model_setting_option',
   'remove_model_setting_chip',
+  // The in-app llama.cpp engine's own settings (Android): its CPU/Hybrid/GPU mode, and the hint that turns on a
+  // DFlash draft found in the library for this model.
+  'set_in_app_llama_mode', 'use_matching_draft',
   // Model load presets (ADR-353).
   'apply_model_preset', 'create_model_preset', 'rename_model_preset', 'delete_model_preset',
 

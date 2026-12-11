@@ -671,6 +671,8 @@ export type LoadProfile = {
   vllm: VllmProfile
   /** LiteRT-LM load controls. Mirrors the daemon's LitertLmProfile. */
   litertLm?: LitertLmProfile
+  /** The in-app llama.cpp engine's controls. Mirrors the daemon's InAppLlamaProfile. */
+  inAppLlama?: InAppLlamaProfile
   extraArgs: string[]
   /** llama.cpp --batch-size. Prompt processing batch size. 0 / absent = engine default (2048). */
   batchSize?: number
@@ -702,11 +704,12 @@ export type LoadProfile = {
  *  LoadProfile.userSetOnly marks such a profile): a control the user did not move is absent, so the
  *  model's own or the automatic value applies there, and a later change to Settings > Model Defaults
  *  still reaches it. Groups the daemon merges key by key are partial too. */
-export type UserSetProfile = Omit<Partial<LoadProfile>, 'sampling' | 'gpu' | 'vllm' | 'litertLm'> & {
+export type UserSetProfile = Omit<Partial<LoadProfile>, 'sampling' | 'gpu' | 'vllm' | 'litertLm' | 'inAppLlama'> & {
   sampling?: Partial<Sampling>
   gpu?: Partial<GpuProfile>
   vllm?: Partial<VllmProfile>
   litertLm?: Partial<LitertLmProfile>
+  inAppLlama?: Partial<InAppLlamaProfile>
   userSetOnly?: boolean
 }
 
@@ -766,6 +769,35 @@ export type LitertLmProfile = { backend: 'auto' | 'cpu' | 'gpu' }
 
 export function defaultLitertLm(): LitertLmProfile {
   return { backend: 'auto' }
+}
+
+/** The in-app llama.cpp engine's load controls (the SDK's llama.cpp row). Mirrors the daemon's InAppLlamaProfile;
+ *  context and threads are the shared fields, the cache types, flash attention and batch size its own (the shared ones
+ *  are llama-server's). `gpuLayers` 0 = all; `batchSize` 0 = the engine's 512. */
+export type InAppLlamaProfile = {
+  mode: 'auto' | 'cpu' | 'hybrid' | 'gpu'
+  gpuApi: 'auto' | 'opencl' | 'vulkan'
+  gpuLayers: number
+  kvMemory: 'default' | 'grow' | 'full'
+  kvTypeK: 'f16' | 'q8_0' | 'q4_0'
+  kvTypeV: 'f16' | 'q8_0' | 'q4_0'
+  flashAttn: 'auto' | 'on' | 'off'
+  batchSize: number
+  repack: boolean
+}
+
+export function defaultInAppLlama(): InAppLlamaProfile {
+  return {
+    mode: 'auto',
+    gpuApi: 'auto',
+    gpuLayers: 0,
+    kvMemory: 'default',
+    kvTypeK: 'f16',
+    kvTypeV: 'f16',
+    flashAttn: 'auto',
+    batchSize: 0,
+    repack: true,
+  }
 }
 
 export function defaultVllm(): VllmProfile {

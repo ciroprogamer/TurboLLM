@@ -32,9 +32,13 @@ describe('loadModeFor', () => {
     expect(loadModeFor({}, npuRow)).toBe('litert-lm')
   })
 
-  it('gives the in-app llama.cpp row and the legacy SDK row no load knobs', () => {
-    expect(loadModeFor({}, { kind: 'turbollm-sdk', formats: ['gguf'] })).toBe('none')
-    expect(loadModeFor({}, { kind: 'turbollm-sdk', formats: ['gguf', 'litertlm'] })).toBe('none')
+  it('gives the in-app llama.cpp row and the legacy SDK row the in-app llama.cpp load options', () => {
+    expect(loadModeFor({}, { kind: 'turbollm-sdk', formats: ['gguf'] })).toBe('sdk-llama')
+    expect(loadModeFor({ format: 'gguf' }, { kind: 'turbollm-sdk', formats: ['gguf', 'litertlm'] })).toBe('sdk-llama')
+  })
+
+  it('gives a .litertlm bundle on the legacy SDK row the LiteRT-LM options, and a row without formats none', () => {
+    expect(loadModeFor({ format: 'litertlm' }, { kind: 'turbollm-sdk', formats: ['gguf', 'litertlm'] })).toBe('litert-lm')
     expect(loadModeFor({}, { kind: 'turbollm-sdk' })).toBe('none')
   })
 })

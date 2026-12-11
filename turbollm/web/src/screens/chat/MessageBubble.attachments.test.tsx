@@ -136,3 +136,18 @@ describe('MessageBubble — read aloud', () => {
     expect(screen.queryByRole('button', { name: 'Read aloud' })).toBeNull()
   })
 })
+
+// Speculative decoding: the stats row says how much of what the draft model proposed the model kept.
+describe('MessageBubble — draft acceptance', () => {
+  const reply = (stats: Message['stats']): Message => ({ ...msg([]), id: 'a1', role: 'assistant', content: 'Paris', stats })
+
+  it('shows the share of the draft the model accepted', () => {
+    show(reply({ tps: 26.7, draftTokens: 120, draftAccepted: 35 }))
+    expect(screen.getByText(/29% of draft accepted/)).toBeTruthy()
+  })
+
+  it('says nothing about a draft when the reply had none', () => {
+    show(reply({ tps: 26.7 }))
+    expect(screen.getByText(/26\.7 tok\/s/).textContent).not.toMatch(/draft/)
+  })
+})

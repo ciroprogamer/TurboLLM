@@ -126,7 +126,8 @@ export const BUNDLED_ENGINE_TITLES = titlesByName({
 
 /** The in-app TurboLLM SDK's engines (ADR-462), keyed by the id the SDK reports in `sdkEngine.id`. */
 export const SDK_ENGINE_TITLES = titlesByName({
-  'llama.cpp-cpu': { title: 'llama.cpp', detail: 'CPU', label: 'llama.cpp (CPU)' },
+  // It runs llama-server's own engine in-app, on the CPU or the phone's GPU; its id and row name keep the original "CPU".
+  'llama.cpp-cpu': { title: 'llama.cpp', detail: 'CPU · GPU · tools, images', label: 'llama.cpp (CPU)' },
   'litert-lm': { title: 'LiteRT-LM', detail: 'CPU · GPU', label: 'LiteRT-LM' },
 })
 

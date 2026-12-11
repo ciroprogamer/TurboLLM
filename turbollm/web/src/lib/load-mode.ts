@@ -5,11 +5,11 @@
 import { readsOnlyLitert } from './engine-groups'
 import type { Engine, ModelEntry } from './types'
 
-export type LoadMode = 'llamacpp' | 'mlx' | 'rapid-mlx' | 'mlx-vlm' | 'vllm' | 'litert-lm' | 'none'
+export type LoadMode = 'llamacpp' | 'mlx' | 'rapid-mlx' | 'mlx-vlm' | 'vllm' | 'litert-lm' | 'sdk-llama' | 'none'
 
-export function loadModeFor(model: Pick<ModelEntry, 'laya'>, activeEngine?: Pick<Engine, 'kind' | 'formats'>): LoadMode {
+export function loadModeFor(model: Pick<ModelEntry, 'laya'> & Partial<Pick<ModelEntry, 'format'>>, activeEngine?: Pick<Engine, 'kind' | 'formats'>): LoadMode {
   if (model.laya) return 'none'
-  if (activeEngine?.kind === 'turbollm-sdk') return sdkRowLoadMode(activeEngine.formats)
+  if (activeEngine?.kind === 'turbollm-sdk') return sdkRowLoadMode(activeEngine.formats, model.format)
   switch (activeEngine?.kind) {
     case 'llama-server':
       return 'llamacpp'
@@ -29,7 +29,12 @@ export function loadModeFor(model: Pick<ModelEntry, 'laya'>, activeEngine?: Pick
 }
 
 /** The in-app SDK's LiteRT-LM row (it reads only .litertlm) takes LiteRT-LM's options (ADR-462): its backend reaches
- *  the SDK through litertLmConfig, its ctx and threads through the load request. Any other SDK row has no knobs. */
-function sdkRowLoadMode(formats: Engine['formats']): LoadMode {
-  return readsOnlyLitert(formats ?? []) ? 'litert-lm' : 'none'
+ *  the SDK through litertLmConfig, its ctx and threads through the load request. A row that reads GGUF (the in-app
+ *  llama.cpp row, and the legacy row for anything but a .litertlm bundle) takes the in-app llama.cpp options, which
+ *  reach the SDK through the load request's `llama` settings. A row with no formats has no knobs. */
+function sdkRowLoadMode(formats: Engine['formats'], modelFormat?: ModelEntry['format']): LoadMode {
+  const read = formats ?? []
+  if (readsOnlyLitert(read)) return 'litert-lm'
+  if (!read.includes('gguf')) return 'none'
+  return modelFormat === 'litertlm' ? 'litert-lm' : 'sdk-llama'
 }

@@ -12,8 +12,8 @@
 import type { LoadProfile, UserSetProfile } from './types'
 
 /** The groups the daemon merges key by key (resolveProfile), so a user's choice in one is kept per key. */
-export type ProfileGroup = 'sampling' | 'gpu' | 'vllm' | 'litertLm'
-const GROUPS: ReadonlySet<string> = new Set<ProfileGroup>(['sampling', 'gpu', 'vllm', 'litertLm'])
+export type ProfileGroup = 'sampling' | 'gpu' | 'vllm' | 'litertLm' | 'inAppLlama'
+const GROUPS: ReadonlySet<string> = new Set<ProfileGroup>(['sampling', 'gpu', 'vllm', 'litertLm', 'inAppLlama'])
 
 function same(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b)

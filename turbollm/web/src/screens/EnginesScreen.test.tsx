@@ -254,7 +254,7 @@ describe('EnginesScreen — the in-app SDK engines beside the llama.cpp server',
   const SDK_LLAMA = sdk('sdk-llama', 'llama.cpp-cpu', 'llama.cpp (CPU)', ['gguf'])
   const SDK_LITERT = sdk('sdk-litert', 'litert-lm', 'LiteRT-LM', ['litertlm'])
   const SERVER = engine({ id: 'srv', name: 'llama-server-android', kind: 'llama-server', binPath: '/data/app/lib/arm64/libllama_server.so', formats: ['gguf'] })
-  const SERVER_FOOTER = "Use this one for tools, image input and embeddings. The in-app engines don't run them yet."
+  const SERVER_FOOTER = "Use this one for tools, image input and embeddings. The in-app LiteRT-LM engine doesn't run them."
   const androidApp = (engines: Engine[]) => {
     state.sys = { os: 'android/android', cpu: '', cores: 8, ramMB: 8000, gpus: [], bundledEnginesOnly: true }
     state.engines = engines
@@ -269,7 +269,7 @@ describe('EnginesScreen — the in-app SDK engines beside the llama.cpp server',
 
     expect(cardTitles()).toEqual(['LiteRT-LM', 'llama.cpp', 'llama.cpp server'])
     expect(within(card('LiteRT-LM')).getByText('CPU · GPU')).toBeTruthy()
-    expect(within(card('llama.cpp')).getByText('CPU')).toBeTruthy()
+    expect(within(card('llama.cpp')).getByText('CPU · GPU · tools, images')).toBeTruthy()
     expect(within(card('llama.cpp server')).getByText('CPU · tools, images')).toBeTruthy()
     expect(screen.getByText('LiteRT-LM · CPU · GPU')).toBeTruthy()
   })
@@ -308,7 +308,7 @@ describe('EnginesScreen — the in-app SDK engines beside the llama.cpp server',
     expect(within(await screen.findByRole('menu')).getByText(/Install more engines below/)).toBeTruthy()
   })
 
-  it('takes each SDK card\'s copy from the runtime it is, without install, tools or vision lines', () => {
+  it('takes each SDK card\'s copy from the runtime it is, without install lines, and tools or vision only off LiteRT-LM', () => {
     androidApp([SERVER, SDK_LLAMA, SDK_LITERT])
     state.activeEngineId = SDK_LITERT.id
     renderScreen()
@@ -316,17 +316,28 @@ describe('EnginesScreen — the in-app SDK engines beside the llama.cpp server',
     expect(within(card('LiteRT-LM')).getByText("Google's on-device runtime")).toBeTruthy()
     expect(within(card('llama.cpp')).getByText('The universal default')).toBeTruthy()
     for (const title of ['LiteRT-LM', 'llama.cpp']) {
-      expect(within(card(title)).queryByText(/termux|python|cuda|install|tools|tool call|vision|image/i)).toBeNull()
+      expect(within(card(title)).queryByText(/termux|python|cuda|install/i)).toBeNull()
     }
+    expect(within(card('LiteRT-LM')).queryByText(/tools|tool call|vision|image/i)).toBeNull()
   })
 
-  it('says on the LiteRT-LM card that it runs .litertlm models, and on the server why it exists', () => {
-    androidApp([SERVER, SDK_LLAMA, SDK_LITERT])
+  it('says on the LiteRT-LM card that it runs .litertlm models, and on the server why it exists only beside LiteRT-LM alone', () => {
+    androidApp([SERVER, SDK_LITERT])
     state.activeEngineId = SDK_LITERT.id
     renderScreen()
 
     expect(within(card('LiteRT-LM')).getByText('Runs .litertlm models once it is selected')).toBeTruthy()
     expect(within(card('llama.cpp server')).getByText(SERVER_FOOTER)).toBeTruthy()
+  })
+
+  // The in-app llama.cpp engine runs llama-server's own engine, so beside it the server has nothing to add.
+  it('keeps the server footer plain beside the in-app llama.cpp engine, which runs tools, images and embeddings', () => {
+    androidApp([SERVER, SDK_LLAMA, SDK_LITERT])
+    state.activeEngineId = SDK_LITERT.id
+    renderScreen()
+
+    expect(screen.queryByText(SERVER_FOOTER)).toBeNull()
+    expect(within(card('llama.cpp server')).getByText('Updates with the app')).toBeTruthy()
     expect(within(card('llama.cpp')).getByText('Updates with the app')).toBeTruthy()
   })
 

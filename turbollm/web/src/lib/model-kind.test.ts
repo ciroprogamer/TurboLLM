@@ -1,7 +1,7 @@
 // ADR-434 (f): a Jev model labels premise/hypothesis pairs and can never chat, so every list
 // that says "pick a model to talk to" must leave it out. One predicate, so no picker can drift.
 import { describe, expect, it } from 'vitest'
-import { chatModelsForPicker, hiddenByUser, isChatModel, isSystemOneModel, loadOffered, textClassificationRuntime, textClassificationRuntimeLabel } from './model-kind'
+import { chatModelsForPicker, draftMatchesTarget, hiddenByUser, isChatModel, isDraftModel, isSystemOneModel, loadOffered, textClassificationRuntime, textClassificationRuntimeLabel } from './model-kind'
 import type { JevInfo, ModelEntry } from './types'
 
 const JEV_INFO: JevInfo = {
@@ -161,5 +161,37 @@ describe('chatModelsForPicker with models hidden by hand', () => {
     const { listed, hidden: counts } = chatModelsForPicker([loaded], false)
     expect(listed.map((m) => m.key)).toEqual(['gemma-270m'])
     expect(counts).toEqual({ byEngine: 0, byUser: 0 })
+  })
+})
+
+// A speculative-decoding draft (the scanner's `draft`) only proposes tokens for the model it was made for: no picker
+// that loads a model to talk to lists it, and Load settings pairs it with its target by its own header.
+describe('draft models', () => {
+  const DSPARK = model({ key: 'dspark', name: 'LFM3 1.7B DSpark', draft: { kind: 'dflash', target: 'LFM3 1.7B', targetRepo: 'LiquidAI/LFM3-1.7B' } })
+
+  it('is no chat model', () => {
+    expect(isDraftModel(DSPARK)).toBe(true)
+    expect(isChatModel(DSPARK)).toBe(false)
+    expect(isDraftModel(model({ key: 'lfm3' }))).toBe(false)
+  })
+
+  it('leaves the chat pickers without counting as hidden', () => {
+    const lfm3 = model({ key: 'lfm3', compatibleWithActiveEngine: true })
+    const { listed, hidden } = chatModelsForPicker([lfm3, { ...DSPARK, compatibleWithActiveEngine: true }], false)
+    expect(listed).toEqual([lfm3])
+    expect(hidden).toEqual({ byEngine: 0, byUser: 0 })
+  })
+
+  it("matches the target its header names: the GGUF repo it came from, less -GGUF, or the model's name", () => {
+    expect(draftMatchesTarget(DSPARK, { name: 'something else', sourceRepo: 'LiquidAI/LFM3-1.7B-GGUF' })).toBe(true)
+    expect(draftMatchesTarget(DSPARK, { name: 'LFM3 1.7B', sourceRepo: null })).toBe(true)
+    expect(draftMatchesTarget(DSPARK, { name: 'lfm3-1.7b', sourceRepo: 'someone/else' })).toBe(true)
+  })
+
+  it('matches no other model, and a draft that names none matches nothing', () => {
+    expect(draftMatchesTarget(DSPARK, { name: 'LFM3 8B', sourceRepo: 'LiquidAI/LFM3-8B-GGUF' })).toBe(false)
+    const unnamed = model({ draft: { kind: 'dflash', target: null, targetRepo: null } })
+    expect(draftMatchesTarget(unnamed, { name: 'LFM3 1.7B', sourceRepo: 'LiquidAI/LFM3-1.7B-GGUF' })).toBe(false)
+    expect(draftMatchesTarget(model({ key: 'lfm3' }), { name: 'LFM3 1.7B' })).toBe(false)
   })
 })

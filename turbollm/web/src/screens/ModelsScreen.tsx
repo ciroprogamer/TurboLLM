@@ -31,7 +31,7 @@ import { useOnboardingState } from '../lib/onboarding-queries'
 import { usePinnedModels } from '../lib/usePinnedModels'
 import { useDocumentScroll } from '../lib/scroll-mode'
 import type { ModelEntry } from '../lib/types'
-import { hiddenByUser, hiddenByUserCount, isChatModel, isSystemOneModel, loadOffered } from '../lib/model-kind'
+import { hiddenByUser, hiddenByUserCount, isChatModel, isDraftModel, isSystemOneModel, loadOffered } from '../lib/model-kind'
 import { TextClassificationRuntimeLabel } from '../components/TextClassificationRuntimeLabel'
 import { cn } from '../lib/utils'
 import { useIsDesktop } from '../lib/useIsDesktop'
@@ -940,6 +940,7 @@ function ModelRow({
   // that's ALSO Vision+MoE (common for the bigger models that carry a NextN head) always had
   // its NextN tag silently crowded out despite the NextN filter/count already finding it.
   const caps = [
+    isDraftModel(m) && 'Draft',
     isSystemOneModel(m) && 'Text classification',
     (m.nextnLayers ?? 0) > 0 && 'NextN',
     m.embedding && 'Embed',
@@ -949,6 +950,19 @@ function ModelRow({
   ].filter(Boolean) as string[]
 
   const loadedBg = loaded ? { background: 'color-mix(in srgb, var(--ok) 6%, transparent)' } : undefined
+  // A speculative-decoding draft never loads on its own (the daemon refuses it): it is picked in its target's Load
+  // settings, under Speculative decoding. Its row says which model it speeds up instead of offering a Load.
+  const draft = isDraftModel(m)
+  const draftLine = m.draft ? `Draft for ${m.draft.target ?? 'another model'}` : null
+  const draftTarget = m.draft?.target ? `${m.draft.target}'s` : 'that model\'s'
+  const draftTitle = !m.draft
+    ? undefined
+    : m.draft.kind === 'eagle3'
+      ? `An EAGLE3 draft model: it speeds up ${m.draft.target ?? 'the model it was made for'} and can't be loaded on ` +
+        `its own. Use it by adding "--spec-type draft-eagle3 --spec-draft-model" and this file to Extra command-line ` +
+        `flags in ${draftTarget} Load settings.`
+      : `A draft model: it speeds up ${m.draft.target ?? 'the model it was made for'} and can't be loaded on its own. ` +
+        `Pick it under Speculative decoding in ${draftTarget} Load settings.`
 
   // ── Shared cells (rendered once; only one layout branch below uses them) ──────
   const nameBlock = (
@@ -998,7 +1012,7 @@ function ModelRow({
       <div className="mt-0.5 flex items-center gap-2 truncate text-[12px] text-muted">
         {showOrigin && <OriginBadge origin={origin} />}
         <span className="truncate">
-          {m.arch}
+          {draftLine ?? m.arch}
           {m.dir ? ` · ${m.dir}` : ''}
           {loaded ? ' · running' : ''}
         </span>
@@ -1038,7 +1052,11 @@ function ModelRow({
 
   const actionButtons = (
     <>
-      {loaded ? (
+      {draft && !loaded ? (
+        <span className="max-w-[160px] truncate whitespace-nowrap text-[12px] text-faint" title={draftTitle}>
+          {m.draft?.target ? `Speeds up ${m.draft.target}` : 'Speeds up its model'}
+        </span>
+      ) : loaded ? (
         <Button size="sm" onClick={() => { track('models', 'eject_model'); onEject(m.key) }} disabled={ejecting} title="Eject model (stop the engine)">
           <CircleSlash size={14} />
           Eject
@@ -1062,7 +1080,7 @@ function ModelRow({
           {loadingThis ? 'Loading…' : 'Load'}
         </Button>
       )}
-      <button
+      {!draft && <button
         type="button"
         onClick={() => { track('models', 'open_model_load_settings'); onTune(m.key) }}
         disabled={!loadable}
@@ -1071,7 +1089,7 @@ function ModelRow({
         className="grid h-8 w-8 place-items-center rounded-md text-muted transition-colors hover:bg-panel-2 hover:text-ink disabled:opacity-40"
       >
         <SlidersHorizontal size={15} />
-      </button>
+      </button>}
       <DropdownMenu>
         <DropdownMenuTrigger
           aria-label="Model actions"

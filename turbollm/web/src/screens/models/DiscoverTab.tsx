@@ -530,14 +530,16 @@ function ResultListRow({
   const secondary = `${fmtCount(item.downloads)} downloads · ${fmtCount(item.likes)} likes${item.updatedAt ? ` · updated ${fmtDate(item.updatedAt)}` : ''}`
   const runtime = item.textClassification?.runtime
   const inLibrary = item.localCount > 0
+  const draft = isDraftRepo(item.tags)
   return (
     <ListRow
       repo={item.repo}
       title={item.repo}
       secondary={secondary}
       gated={item.gated}
-      chips={(runtime || inLibrary) && (
+      chips={(runtime || inLibrary || draft) && (
         <>
+          {draft && <DraftChip />}
           {runtime && <RuntimeLabel runtime={runtime} />}
           {inLibrary && <InLibraryChip count={item.localCount} />}
         </>
@@ -567,6 +569,25 @@ function Avatar({ seed }: { seed: string }) {
     >
       {letter}
     </div>
+  )
+}
+
+/** A repo of speculative-decoding drafts (its Hugging Face tags carry `draft-model`): its files speed up another
+ *  model and never chat on their own, so it is marked before anyone downloads it as a model. */
+export function isDraftRepo(tags: readonly string[] | undefined): boolean {
+  return (tags ?? []).some((tag) => tag.toLowerCase() === 'draft-model')
+}
+
+/** Quiet label on a draft repo's row (isDraftRepo). */
+function DraftChip() {
+  return (
+    <span
+      className="inline-flex shrink-0 items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+      style={{ color: 'var(--muted)', background: 'color-mix(in srgb, var(--muted) 14%, transparent)' }}
+      title="A speculative-decoding draft: it speeds up the model it was made for and doesn't chat on its own. After downloading, pick it under Speculative decoding in that model's Load settings."
+    >
+      Draft model
+    </span>
   )
 }
 

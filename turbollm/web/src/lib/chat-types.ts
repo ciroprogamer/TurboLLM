@@ -15,6 +15,10 @@ export interface MessageStats {
   aborted: boolean
   /** How much of a spoken reply its listener heard before interrupting it; the reply was cut to that. */
   heardMs?: number
+  /** Speculative decoding only: the tokens the draft model proposed over the reply, and how many of them the model
+   *  kept. */
+  draftTokens?: number
+  draftAccepted?: number
 }
 
 /** A file a run_python call handed back (GitHub #52; the daemon's chat/db.ts ToolOutput). */

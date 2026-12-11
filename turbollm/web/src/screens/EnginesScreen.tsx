@@ -2160,7 +2160,7 @@ function BundledEngineGallery({ list, activeEngine }: { list: EnginesList | unde
   const mut = useEngineMutations()
   const { data: status } = useStatus()
   const engines = inBundledCardOrder((list?.engines ?? []).filter((e) => e.kind !== 'laya'))
-  const sdkRegistered = engines.some(isSdkRow)
+  const inAppLitertOnly = engines.some(isSdkRow) && engines.filter(isSdkRow).every(isSdkLitertRow)
   const running = status?.engine.state === 'running' || status?.engine.state === 'starting'
   // The engine the loaded model runs on, which need not be the active one (an install or Enable activates another
   // without stopping the model).
@@ -2188,7 +2188,7 @@ function BundledEngineGallery({ list, activeEngine }: { list: EnginesList | unde
             isActive={e.id === activeEngine?.id}
             isRunning={e.id === servingId && running}
             busy={mut.activate.isPending}
-            footer={bundledCardFooter(e, sdkRegistered)}
+            footer={bundledCardFooter(e, inAppLitertOnly)}
             onUse={() => use(e)}
           />
         ))}
@@ -2204,20 +2204,21 @@ function inBundledCardOrder(engines: Engine[]): Engine[] {
   return [...engines].sort((a, b) => rank(a) - rank(b))
 }
 
-/** One line under a Built-in card. The llama.cpp server says why it is there only beside the in-app engines, which
- *  do not run tools, image input or embeddings yet; it states a fact, not advice prompted by an error. */
-function bundledCardFooter(e: Engine, sdkRegistered: boolean): string {
+/** One line under a Built-in card. The llama.cpp server says why it is there only when the in-app engines are
+ *  LiteRT-LM alone, which runs no tools, image input or embeddings: the in-app llama.cpp engine runs llama-server's
+ *  own engine and does. It states a fact, not advice prompted by an error. */
+function bundledCardFooter(e: Engine, inAppLitertOnly: boolean): string {
   if (readsOnlyLitert(e.formats ?? [])) return 'Runs .litertlm models once it is selected'
-  if (e.name === ANDROID_CPU_SERVER_NAME && sdkRegistered) {
-    return "Use this one for tools, image input and embeddings. The in-app engines don't run them yet."
+  if (e.name === ANDROID_CPU_SERVER_NAME && inAppLitertOnly) {
+    return "Use this one for tools, image input and embeddings. The in-app LiteRT-LM engine doesn't run them."
   }
   return 'Updates with the app'
 }
 
-/** Desktop/Termux copy with no meaning inside the app (installing Python, CUDA, …); on an in-app SDK engine also any
- *  tools or vision claim, since the SDK runs neither. */
+/** Desktop/Termux copy with no meaning inside the app (installing Python, CUDA, …); on the in-app LiteRT-LM engine also
+ *  any tools or vision claim, since it runs neither (the in-app llama.cpp engine runs both). */
 function appliesInsideTheApp(e: Engine): (line: string) => boolean {
-  return (line) => !/termux|python|cuda|install/i.test(line) && !(isSdkRow(e) && /tools|tool call|vision|image/i.test(line))
+  return (line) => !/termux|python|cuda|install/i.test(line) && !(isSdkLitertRow(e) && /tools|tool call|vision|image/i.test(line))
 }
 
 function BundledEngineCard({

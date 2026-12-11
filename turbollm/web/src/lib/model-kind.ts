@@ -2,10 +2,37 @@ import type { ModelEntry, TextClassificationRuntime } from './types'
 
 const RUNTIME_LABELS: Record<TextClassificationRuntime, string> = { vllm: 'vLLM', laya: 'Laya engine' }
 
-/** A model a chat/code/routine turn can run on. A text classification model labels or scores text; it never
- *  chats. */
-export function isChatModel(m: Pick<ModelEntry, 'jev' | 'laya'>): boolean {
-  return !isSystemOneModel(m)
+/** A model a chat/code/routine turn can run on. A text classification model labels or scores text; a speculative-
+ *  decoding draft only proposes tokens for the model it was made for (isDraftModel): neither chats. */
+export function isChatModel(m: Pick<ModelEntry, 'jev' | 'laya' | 'draft'>): boolean {
+  return !isSystemOneModel(m) && !isDraftModel(m)
+}
+
+/** A speculative-decoding draft (the scanner's `draft`): picked in its target's Load settings, never loaded alone. */
+export function isDraftModel(m: Pick<ModelEntry, 'draft'>): boolean {
+  return m.draft !== undefined && m.draft !== null
+}
+
+/** The `owner/repo` a GGUF repo was converted from: its name without a `-GGUF` suffix, lowercased. */
+function baseRepoOf(repo: string): string {
+  return repo.trim().toLowerCase().replace(/-gguf$/, '')
+}
+
+/** A label without case, spacing or punctuation: "LFM3 1.7B" and "lfm3-1.7b" compare equal. */
+function labelKey(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9.]+/g, '')
+}
+
+/** Whether `draft` was made for `target`: the Hugging Face repo its header names is the one the target came from
+ *  (its GGUF repo less `-GGUF`), or the target model's name is the one it names. */
+export function draftMatchesTarget(
+  draft: Pick<ModelEntry, 'draft'>,
+  target: { name?: string | null; sourceRepo?: string | null },
+): boolean {
+  const info = draft.draft
+  if (!info) return false
+  if (info.targetRepo && target.sourceRepo && baseRepoOf(info.targetRepo) === baseRepoOf(target.sourceRepo)) return true
+  return !!info.target && !!target.name && labelKey(info.target) === labelKey(target.name)
 }
 
 /** Whether the Models screen or a model picker lists `m` for loading: when the selected engine can run it, or when the

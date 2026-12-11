@@ -123,7 +123,7 @@ test('Q-16: the spawned CPU server\'s titles are keyed by its one named constant
 
 test('W-1: the in-app SDK engines are titled by their SDK engine id', () => {
   assert.deepEqual(SDK_ENGINE_TITLES['litert-lm'], { title: 'LiteRT-LM', detail: 'CPU · GPU', label: 'LiteRT-LM' })
-  assert.deepEqual(SDK_ENGINE_TITLES['llama.cpp-cpu'], { title: 'llama.cpp', detail: 'CPU', label: 'llama.cpp (CPU)' })
+  assert.deepEqual(SDK_ENGINE_TITLES['llama.cpp-cpu'], { title: 'llama.cpp', detail: 'CPU · GPU · tools, images', label: 'llama.cpp (CPU)' })
   assert.deepEqual(bundledTitles(sdkLitert), SDK_ENGINE_TITLES['litert-lm'])
   assert.deepEqual(bundledTitles(sdkLlama), SDK_ENGINE_TITLES['llama.cpp-cpu'])
 })

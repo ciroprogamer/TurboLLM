@@ -95,6 +95,7 @@ function StatsRow({ stats, errorShown }: { stats: Partial<MessageStats>; errorSh
   const parts: string[] = []
   if (stats.tps)          parts.push(`${stats.tps.toFixed(1)} tok/s`)
   if (stats.promptTps)    parts.push(`${stats.promptTps.toFixed(0)} tok/s prefill`)
+  if (stats.draftTokens)  parts.push(`${Math.round(((stats.draftAccepted ?? 0) / stats.draftTokens) * 100)}% of draft accepted`)
   if (stats.ttftMs != null && stats.ttftMs > 0) parts.push(`${(stats.ttftMs / 1000).toFixed(2)}s TTFT`)
   if (stats.promptTokens != null && stats.genTokens != null) parts.push(`${stats.promptTokens}+${stats.genTokens} tokens`)
   if (stats.cachedTokens != null && stats.cachedTokens > 0) {
@@ -112,6 +113,7 @@ function StatsRow({ stats, errorShown }: { stats: Partial<MessageStats>; errorSh
     stats.model       ? `Model: ${stats.model}` : '',
     stats.promptMs    ? `Prefill: ${stats.promptMs.toFixed(0)}ms` : '',
     stats.genMs       ? `Gen: ${stats.genMs.toFixed(0)}ms` : '',
+    stats.draftTokens ? `Draft: ${stats.draftAccepted ?? 0} of ${stats.draftTokens} proposed tokens accepted` : '',
     stats.ctxUsed != null ? `Context: ${stats.ctxUsed} / ${stats.ctxMax}` : '',
     stats.aborted     ? 'Aborted' : '',
   ].filter(Boolean).join('\n')

@@ -110,6 +110,9 @@ export interface ModelEntry {
   /** True for embedding models (BERT-family arch or known embed filename patterns).
    *  Passed to llama-server as --embeddings to activate /v1/embeddings. */
   embedding: boolean
+  /** Present only for a speculative-decoding draft that cannot run on its own (a DFlash-family or EAGLE3 GGUF): a file that
+   *  speeds up another model and cannot chat on its own. Absent = not a draft. */
+  draft?: DraftInfo
   /** Present only for a Jev (NLI cross-encoder) model, ADR-434 (g) — absent = not a Jev model.
    *  A Jev entry is always `vision: false` and `embedding: false`. */
   jev?: JevInfo
@@ -121,6 +124,45 @@ export interface ModelEntry {
   hasProfile: boolean
   benchTps: number | null
   mtime: string
+}
+
+/** The model a draft drafts for, as its header names it (`general.base_model.0`); null when it names none. */
+export interface DraftInfo {
+  /** llama.cpp's architecture for it: `dflash` for the DFlash family (DFlash, DFlash2, DSpark, Lilicorr), which
+   *  Speculative decoding's DFlash mode takes, or `eagle3`, which llama.cpp takes as `--spec-type draft-eagle3`. */
+  kind: DraftKind
+  /** The target's name, e.g. "LFM3 1.7B". */
+  target: string | null
+  /** The target's Hugging Face repo as `owner/repo`, e.g. "LiquidAI/LFM3-1.7B". */
+  targetRepo: string | null
+}
+
+export type DraftKind = 'dflash' | 'eagle3'
+
+/** The architectures of drafts that cannot run on their own: each reads its target's hidden states. A chat model
+ *  published as a draft (tagged `draft-model`, as small models made for classic drafting are) runs on its own as well,
+ *  so a tag alone does not make a draft. */
+const DRAFT_ARCHES: ReadonlyMap<string, DraftKind> = new Map([['dflash', 'dflash'], ['eagle3', 'eagle3']])
+
+/** The draft facts of a GGUF header, or undefined for a model that is not a draft. */
+export function draftOf(meta: Pick<GgufMeta, 'arch' | 'baseModelName' | 'baseModelRepo'> | null): DraftInfo | undefined {
+  if (!meta) return undefined
+  const kind = DRAFT_ARCHES.get(meta.arch.toLowerCase())
+  if (!kind) return undefined
+  return { kind, target: meta.baseModelName || null, targetRepo: meta.baseModelRepo || null }
+}
+
+/** Why a draft model is not loaded on its own, and where it is used instead: the daemon's refusal of every load that
+ *  names one (a manual Load, the gateway's auto-swap). */
+export function draftLoadRefusal(name: string, draft: Pick<DraftInfo, 'kind' | 'target'>): string {
+  const { target } = draft
+  const what = target ? `it speeds up ${target}` : 'it speeds up the model it was made for'
+  const model = target ? `${target}'s` : "that model's"
+  if (draft.kind === 'eagle3') {
+    return `${name} is an EAGLE3 draft model: ${what} and can't be loaded on its own. Use it from ${model} Load settings, ` +
+      'by adding "--spec-type draft-eagle3 --spec-draft-model <this file>" to Extra command-line flags.'
+  }
+  return `${name} is a draft model: ${what} and can't be loaded on its own. Pick it under Speculative decoding in ${model} Load settings.`
 }
 
 /** What a model's chat template says about reasoning effort: whether it has the control, and the levels when readable. */
@@ -162,7 +204,10 @@ interface ParsedGguf {
 // 8: perLayerEmbdBytes and the chat template's reasoning read (the template text itself is not cached; a row
 // without that read is parsed again, so no bump past 8 was needed) — a row cached by an older build predates
 // them, so a model with a per-layer embedding table would keep reporting none.
-const CACHE_VERSION = 8
+// 9: tags and base model (general.tags, general.base_model.0.*), which mark a speculative-decoding draft and the model
+// it drafts for — a row cached by an older build predates them, so a draft already scanned would keep listing as a
+// model of its own.
+const CACHE_VERSION = 9
 
 /** Optional attention-layout metadata the GGUF parser surfaces (ADR-223).
  *
@@ -633,6 +678,7 @@ export class Scanner {
     const name = meta?.name || cleanName(fileName)
     const vision = mmprojPath !== null
     const arch = meta?.arch ?? 'unknown'
+    const draft = draftOf(meta)
     const key = `${name.toLowerCase()}|${quant}|${sizeBytes}`
 
     // The key this same file would have gotten under the PRE-fix precedence (metadata trusted
@@ -675,6 +721,7 @@ export class Scanner {
       hasChatTemplate: meta?.hasChatTemplate ?? false,
       ...reasoningFieldsOf(reasoning),
       embedding: isEmbeddingModel(arch, fileName),
+      ...(draft ? { draft } : {}),
       incomplete: incomplete || cutShort,
       parseError,
       loaded: false, // overlaid live by the API layer

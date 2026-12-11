@@ -75,13 +75,13 @@ test('model without a table reports 0', async () => {
   }
 })
 
-test('the cache is written at version 8, so rows from before the table field are re-parsed', async () => {
+test('the cache is written at version 8 or later, so rows from before the table field are re-parsed', async () => {
   const root = tmpDir('turbollm-per-layer-')
   try {
     writeFileSync(join(root, 'm-Q8_0.gguf'), ggufFile([WEIGHTS, TABLE], KVS))
     await scanOnly(root)
     const cache = JSON.parse(readFileSync(join(root, 'models-cache.json'), 'utf8')) as { version: number }
-    assert.equal(cache.version, 8)
+    assert.ok(cache.version >= 8, `cache version ${cache.version}`)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

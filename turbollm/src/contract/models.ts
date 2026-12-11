@@ -83,6 +83,10 @@ export type ModelEntry = {
   /** True when the model is an embedding model (BERT-family or embed filename pattern).
    *  Activates --embeddings at startup so /v1/embeddings is available. */
   embedding: boolean
+  /** Set only for a speculative-decoding draft that cannot run on its own (a DFlash-family or EAGLE3 GGUF): it speeds
+   *  up the model it names and never loads on its own. `kind` is its llama.cpp architecture; `target`/`targetRepo` are
+   *  what its header names (null when none); the twin is `DraftInfo` in src/models/scanner.ts. */
+  draft?: { kind: 'dflash' | 'eagle3'; target: string | null; targetRepo: string | null }
   incomplete: boolean
   parseError: string | null
   loaded: boolean

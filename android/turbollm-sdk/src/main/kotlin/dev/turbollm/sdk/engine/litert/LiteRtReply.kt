@@ -13,10 +13,19 @@ import kotlinx.coroutines.isActive
 
 /**
  * One reply in its own conversation, on the engine thread (architecture §2.7). A chunk's thinking becomes
- * [CoreEngineEvent.Reasoning] and its answer text [CoreEngineEvent.Text]. Usage is the conversation's token-count delta
- * (thinking included), timings are wall-clock, and the conversation is always closed: after a cancel, first
- * stopping the process.
+ * [CoreEngineEvent.Reasoning] and its answer text [CoreEngineEvent.Text]. Timings are wall-clock, and the conversation
+ * is always closed: after a cancel, first stopping the process.
+ *
+ * Usage: a conversation takes in its context (system prompt, history) and the user turn only once the reply starts, so
+ * what it holds before the send leaves them out (nothing, for a fresh one). Counted from there, the whole prompt went
+ * among the generated tokens: 942 for a reply of about 40 to "Hi". The prompt, its time and the generated tokens are
+ * LiteRT's own benchmark's when it counted the prompt, as the core's LiteRT engine reads them; a chunk can carry more
+ * than one token, so the pieces streamed (thinking included) stand for the generated tokens only without one. Then the
+ * prompt is what the conversation holds at the end less the pieces (short by the thinking, where LiteRT keeps that out
+ * of the cache), timed to the first chunk. The generation is timed from the first chunk to the end.
  */
+private const val MILLIS_PER_SECOND = 1000.0
+
 internal class LiteRtReply(private val model: LiteRtModel, private val clock: Clock) {
 
     fun events(prompt: LiteRtPrompt): Flow<CoreEngineEvent> = flow {
@@ -36,21 +45,25 @@ internal class LiteRtReply(private val model: LiteRtModel, private val clock: Cl
         conversation: LiteRtConversation,
         prompt: LiteRtPrompt,
     ): CoreEngineEvent.Done {
-        val promptTokens = conversation.tokenCount()
+        val heldBeforeSend = conversation.tokenCount()
         val sent = clock.nowMillis()
         var firstChunkAt: Long? = null
+        var pieces = 0
         conversation.reply(prompt.userTurn).collect { chunk ->
-            if (firstChunkAt == null) firstChunkAt = reportPrefill(promptTokens, sent)
+            if (firstChunkAt == null) firstChunkAt = reportPrefill(heldBeforeSend, sent)
+            if (chunk.thought.isNotEmpty() || chunk.text.isNotEmpty()) pieces++
             emitParts(chunk)
         }
         val ended = clock.nowMillis()
-        val completionTokens = conversation.tokenCount() - promptTokens
         val prefilled = firstChunkAt ?: ended
+        val measured = conversation.benchmark()?.takeIf { it.prefillTokens > 0 && it.prefillTokensPerSecond > 0 }
+        val completionTokens = measured?.decodeTokens?.takeIf { it > 0 } ?: pieces
         return CoreEngineEvent.Done(
             reason = finishReason(completionTokens, prompt.maxOutputTokens),
-            promptTokens = promptTokens,
+            promptTokens = measured?.prefillTokens ?: maxOf(conversation.tokenCount() - pieces, heldBeforeSend),
             completionTokens = completionTokens,
-            promptMs = (prefilled - sent).toDouble(),
+            promptMs = measured?.let { it.prefillTokens * MILLIS_PER_SECOND / it.prefillTokensPerSecond }
+                ?: (prefilled - sent).toDouble(),
             genMs = (ended - prefilled).toDouble(),
         )
     }

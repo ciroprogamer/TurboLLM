@@ -12,7 +12,7 @@ use turbollm_engine::{
     GenerationParams, InProcess, InvalidReason, ModelInfo, NativeBackend, NativeModel,
     REPLY_CANCELLED, Role, StallPolicy,
 };
-use turbollm_engine_litert::api::EngineSettings;
+use turbollm_engine_litert::api::{Benchmark, BenchmarkTurn, EngineSettings};
 use turbollm_engine_litert::prompt::LiteRtPrompt;
 use turbollm_engine_litert::{ENGINE_THREAD_NAME, LiteRtModel};
 
@@ -245,8 +245,7 @@ async fn a_reply_streams_each_chunk_as_text_then_done_with_the_benchmarks_counts
 }
 
 #[tokio::test]
-async fn without_a_benchmark_the_timings_are_wall_clock_from_the_send_to_the_first_chunk_and_the_end()
- {
+async fn without_a_benchmark_the_pieces_stand_for_the_tokens_and_the_wall_clock_for_the_timings() {
     let fake = FakeLiteRt::new();
     {
         let mut script = fake.script();
@@ -261,7 +260,127 @@ async fn without_a_benchmark_the_timings_are_wall_clock_from_the_send_to_the_fir
     let done = EngineEvent::Done {
         reason: FinishReason::Stop,
         prompt_tokens: 0,
-        completion_tokens: 0,
+        completion_tokens: 2,
+        prompt_ms: 30.0,
+        gen_ms: 70.0,
+    };
+    assert_eq!(done_of(&events), &done);
+}
+
+/// A benchmark that counted no prompt, and a decode count no reply of two pieces could have.
+fn a_benchmark_that_counted_no_prompt(prefill: Vec<BenchmarkTurn>) -> Benchmark {
+    Benchmark {
+        prefill,
+        decode: vec![BenchmarkTurn {
+            tokens: 1068,
+            tokens_per_sec: 76.7,
+        }],
+        held_tokens: 500,
+    }
+}
+
+#[tokio::test]
+async fn a_benchmark_that_counted_no_prompt_gives_way_to_the_pieces_the_clock_and_the_conversations_count()
+ {
+    for prefill in [
+        Vec::new(),
+        vec![BenchmarkTurn {
+            tokens: 0,
+            tokens_per_sec: 0.0,
+        }],
+    ] {
+        let fake = FakeLiteRt::new();
+        {
+            let mut script = fake.script();
+            script.benchmark = Ok(a_benchmark_that_counted_no_prompt(prefill.clone()));
+            script.prefill_ms = 30;
+            script.generation_ms = 70;
+        }
+        let manager = loaded(&fake).await;
+
+        let events = reply(&manager, question()).await.unwrap();
+
+        let done = EngineEvent::Done {
+            reason: FinishReason::Stop,
+            prompt_tokens: 498,
+            completion_tokens: 2,
+            prompt_ms: 30.0,
+            gen_ms: 70.0,
+        };
+        assert_eq!(done_of(&events), &done, "prefill {prefill:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_capped_reply_counted_by_its_pieces_ends_by_length_when_they_reach_the_cap() {
+    let fake = FakeLiteRt::new();
+    fake.script().benchmark = Ok(a_benchmark_that_counted_no_prompt(Vec::new()));
+    let manager = loaded(&fake).await;
+
+    let events = reply(
+        &manager,
+        asking(GenerationParams {
+            max_tokens: Some(2),
+            ..GenerationParams::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(
+            done_of(&events),
+            EngineEvent::Done {
+                reason: FinishReason::Length,
+                completion_tokens: 2,
+                ..
+            }
+        ),
+        "{:?}",
+        done_of(&events)
+    );
+}
+
+#[tokio::test]
+async fn each_reply_logs_its_pieces_and_times_beside_the_benchmarks_figures() {
+    let fake = FakeLiteRt::new();
+    {
+        let mut script = fake.script();
+        script.benchmark = Ok(a_benchmark_that_counted_no_prompt(Vec::new()));
+        script.prefill_ms = 30;
+        script.generation_ms = 70;
+    }
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let manager = loaded_logging_to(&fake, &lines).await;
+
+    reply(&manager, question()).await.unwrap();
+
+    assert_eq!(
+        lines.lock().unwrap().last().map(String::as_str),
+        Some(
+            "LiteRT-LM reply: streamed 2 pieces, the first 30 ms after the send, the last 70 ms after the first; \
+             benchmark prefill none, decode 1068 tokens at 76.7/s; the conversation held 500 tokens"
+        )
+    );
+}
+
+#[tokio::test]
+async fn the_benchmarks_speeds_win_over_a_wall_clock_that_saw_less() {
+    let fake = FakeLiteRt::new();
+    {
+        let mut script = fake.script();
+        script.benchmark = Ok(counters(12, 400.0, 7, 100.0));
+        script.prefill_ms = 5;
+        script.generation_ms = 5;
+    }
+    let manager = loaded(&fake).await;
+
+    let events = reply(&manager, question()).await.unwrap();
+
+    let done = EngineEvent::Done {
+        reason: FinishReason::Stop,
+        prompt_tokens: 12,
+        completion_tokens: 7,
         prompt_ms: 30.0,
         gen_ms: 70.0,
     };
@@ -269,13 +388,13 @@ async fn without_a_benchmark_the_timings_are_wall_clock_from_the_send_to_the_fir
 }
 
 #[tokio::test]
-async fn the_benchmarks_counters_and_speeds_win_over_the_wall_clock() {
+async fn a_benchmark_faster_than_the_wall_clock_gives_way_to_the_wall_clock() {
     let fake = FakeLiteRt::new();
     {
         let mut script = fake.script();
-        script.benchmark = Ok(counters(12, 400.0, 7, 100.0));
-        script.prefill_ms = 5;
-        script.generation_ms = 5;
+        script.benchmark = Ok(counters(12, 4000.0, 7, 1000.0));
+        script.prefill_ms = 30;
+        script.generation_ms = 70;
     }
     let manager = loaded(&fake).await;
 

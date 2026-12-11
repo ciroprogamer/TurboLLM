@@ -15,8 +15,10 @@ fn spec() -> LoadSpec {
         path: PathBuf::from("model.litertlm"),
         context_size: None,
         threads: 1,
+        requested_threads: None,
         backend: Backend::Cpu,
         cache_dir: PathBuf::from("cache"),
+        llama: Default::default(),
     }
 }
 

@@ -11,11 +11,11 @@ use turbollm_engine::{
     AbortSignal, EngineError, EngineEvent, EventSink, FinishReason, GenerateRequest,
 };
 
-use crate::Clock;
 use crate::api::{Benchmark, BenchmarkTurn, ChunkSink, EngineHandle, LiteRtCalls, RawChunk};
 use crate::chunk::parse_chunk;
 use crate::model::{CurrentConversation, cancel_current, lock};
 use crate::prompt::LiteRtPrompt;
+use crate::{Clock, LiteRtLog};
 
 const GENERATING_FAILED: &str = "LiteRT-LM failed while generating: ";
 /// How often a reply that should stop is told so again. A cancel flags only the tasks the runtime
@@ -32,6 +32,7 @@ pub(crate) struct ReplyContext<'a> {
     pub engine: &'a EngineHandle,
     pub current: &'a CurrentConversation,
     pub clock: &'a Clock,
+    pub log: &'a LiteRtLog,
 }
 
 /// Streams one reply into `sink`: Prefilled at the first chunk, reasoning before text per chunk,
@@ -64,6 +65,9 @@ struct Arrival {
 #[derive(Default)]
 struct Streamed {
     first_chunk_at: Option<Duration>,
+    /// Chunks that delivered text or thought. LiteRT streams about one a token: 504 for 512 tokens on a desktop CPU,
+    /// the rest being markers it does not stream.
+    pieces: u32,
     ended_at: Duration,
     error: Option<String>,
     consumer_left: bool,
@@ -177,6 +181,9 @@ impl Reply<'_, '_> {
             streamed.first_chunk_at = Some(at);
             self.emit(self.prefilled(at), streamed);
         }
+        if !parts.thought.is_empty() || !parts.text.is_empty() {
+            streamed.pieces = streamed.pieces.saturating_add(1);
+        }
         if !parts.thought.is_empty() {
             self.emit(EngineEvent::Reasoning(parts.thought), streamed);
         }
@@ -238,26 +245,49 @@ impl Reply<'_, '_> {
         if let Some(error) = &streamed.error {
             return Err(self.failure(error));
         }
+        (self.context.log)(&account(streamed, benchmark, self.sent_at));
         let done = self.done(streamed, benchmark);
         self.sink
             .emit(done)
             .map_err(|_closed| EngineError::reply_cancelled())
     }
 
-    /// Usage is the benchmark's counters and speeds (E-3); what it lacks is the wall clock.
+    /// Usage is the benchmark's counters (E-3), each timing the longer of the benchmark's and the wall clock's, when the
+    /// benchmark counted the prompt. A reply always has a prompt, so a benchmark that counted none is no account of
+    /// this reply, and its decode count is not trusted either. Then the pieces streamed stand for the generated tokens
+    /// (about one a token), the wall clock for both timings, and what the conversation held at the end, less those
+    /// pieces, for the prompt. Without a benchmark at all, the same.
     fn done(&self, streamed: &Streamed, benchmark: &Benchmark) -> EngineEvent {
         let first_chunk_at = streamed.first_chunk_at.unwrap_or(streamed.ended_at);
         let prompt_wall = first_chunk_at.saturating_sub(self.sent_at);
         let gen_wall = streamed.ended_at.saturating_sub(first_chunk_at);
-        let prefill = benchmark.prefill.last();
-        let decode = benchmark.decode.last();
-        let completion_tokens = tokens_of(decode);
+        let (prompt_tokens, completion_tokens, prompt_ms, gen_ms) =
+            match benchmark.prefill.last().filter(|turn| turn.tokens > 0) {
+                Some(prefill) => {
+                    let decode = benchmark.decode.last();
+                    (
+                        tokens_of(Some(prefill)),
+                        tokens_of(decode),
+                        measured_ms(Some(prefill), prompt_wall),
+                        measured_ms(decode, gen_wall),
+                    )
+                }
+                None => (
+                    benchmark
+                        .held_tokens
+                        .saturating_sub(streamed.pieces)
+                        .max(self.prompt_tokens),
+                    streamed.pieces,
+                    millis(prompt_wall),
+                    millis(gen_wall),
+                ),
+            };
         EngineEvent::Done {
             reason: self.finish_reason(completion_tokens),
-            prompt_tokens: prefill.map_or(self.prompt_tokens, |turn| tokens_of(Some(turn))),
+            prompt_tokens,
             completion_tokens,
-            prompt_ms: measured_ms(prefill, prompt_wall),
-            gen_ms: measured_ms(decode, gen_wall),
+            prompt_ms,
+            gen_ms,
         }
     }
 
@@ -291,16 +321,46 @@ fn stamping_sink(queue: Sender<Arrival>, clock: Clock) -> ChunkSink {
     })
 }
 
+/// The reply's own figures and the benchmark's, for the device log: what tells a wrong benchmark from a slow reply.
+fn account(streamed: &Streamed, benchmark: &Benchmark, sent_at: Duration) -> String {
+    let first_chunk_at = streamed.first_chunk_at.unwrap_or(streamed.ended_at);
+    format!(
+        "LiteRT-LM reply: streamed {} pieces, the first {:.0} ms after the send, the last {:.0} ms after the first; \
+         benchmark prefill {}, decode {}; the conversation held {} tokens",
+        streamed.pieces,
+        millis(first_chunk_at.saturating_sub(sent_at)),
+        millis(streamed.ended_at.saturating_sub(first_chunk_at)),
+        turns(&benchmark.prefill),
+        turns(&benchmark.decode),
+        benchmark.held_tokens,
+    )
+}
+
+fn turns(turns: &[BenchmarkTurn]) -> String {
+    if turns.is_empty() {
+        return "none".to_owned();
+    }
+    turns
+        .iter()
+        .map(|turn| format!("{} tokens at {:.1}/s", turn.tokens, turn.tokens_per_sec))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn tokens_of(turn: Option<&BenchmarkTurn>) -> u32 {
     turn.map_or(0, |turn| u32::try_from(turn.tokens).unwrap_or(u32::MAX))
 }
 
-/// The turn's tokens over its speed, or `wall` when the benchmark gave no speed.
+/// The turn's tokens over its speed, but never less than `wall`, what this side's clock saw of the turn. Both can fall
+/// short of the real time: the clock misses what happened before the first chunk (or a burst of chunks at the end), and
+/// the benchmark's speed can leave out work it does not time. A turn cannot have taken less time than the clock saw of
+/// it. Without a speed, `wall` alone.
 fn measured_ms(turn: Option<&BenchmarkTurn>, wall: Duration) -> f64 {
-    turn.filter(|turn| turn.tokens_per_sec > 0.0).map_or_else(
-        || millis(wall),
-        |turn| turn.tokens as f64 * 1000.0 / turn.tokens_per_sec,
-    )
+    let wall_ms = millis(wall);
+    turn.filter(|turn| turn.tokens_per_sec > 0.0)
+        .map_or(wall_ms, |turn| {
+            (turn.tokens as f64 * 1000.0 / turn.tokens_per_sec).max(wall_ms)
+        })
 }
 
 fn millis(duration: Duration) -> f64 {

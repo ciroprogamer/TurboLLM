@@ -1,46 +1,46 @@
 {
-  "version": "0.19.0",
+  "version": "0.20.1",
   "android": {
     "arm64-v8a": {
-      "file": "litert_lm_api-0.19.0-py3-none-android_23_arm64_v8a.whl",
-      "url": "https://files.pythonhosted.org/packages/86/99/cdbc6aded2dc6180cc488555c3988521eeca97138b41e1c7850e1cf9d22f/litert_lm_api-0.19.0-py3-none-android_23_arm64_v8a.whl",
-      "sha256": "16fa661fda495154a17e3c726948e81f3ab3e4ad7ea76a4c4f4cca3116d4b837",
+      "file": "litert_lm_api-0.20.1-py3-none-android_23_arm64_v8a.whl",
+      "url": "https://files.pythonhosted.org/packages/44/c6/e9f7460c0ca8b20e808a330385c58b6544bf3d0a8a13a146d8ea597960e7/litert_lm_api-0.20.1-py3-none-android_23_arm64_v8a.whl",
+      "sha256": "32aea3a8712bd9a8a00895d27f7ffd5c6a0689d5a4e55bb97badc71f0a001357",
       "member": "litert_lm/liblitert-lm.so",
-      "librarySha256": "28fa8433febc49a99f4bd3ef8cb82c2912457cfe274d97944debeabdeb97fc78",
+      "librarySha256": "a05484176667cb2e4c9168ce3b771787a93ce662e01d9876cd9e993975851ab4",
       "elfMachine": 183
     },
     "x86_64": {
-      "file": "litert_lm_api-0.19.0-py3-none-android_23_x86_64.whl",
-      "url": "https://files.pythonhosted.org/packages/fe/01/34b34e8ee955bca1d628a92d757734f5b44df8729d4d0cf7022ef8b710f6/litert_lm_api-0.19.0-py3-none-android_23_x86_64.whl",
-      "sha256": "6160f13a3ffef8a5a404fb463f2b7542754b4934f7b0a1a0309a936a314f6371",
+      "file": "litert_lm_api-0.20.1-py3-none-android_23_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/3d/1e/c4b47d9ce702ab88fc3ae7cf03ce03cc07a91f2f7a49e59b4bc98dec523e/litert_lm_api-0.20.1-py3-none-android_23_x86_64.whl",
+      "sha256": "76c5550d9a066076361ffbc21f60b3cba83288a6f1c57ca1c72063c0b565909b",
       "member": "litert_lm/liblitert-lm.so",
-      "librarySha256": "b9dcd7df99e7a46b0aa0875c267012bdd35e88e28d3501fed0a1dc28eee93e7c",
+      "librarySha256": "b6a3309b38b4ea54f8f2c3ff6a12d280be4bb00ce174c05cef4e00e4cbe74fd2",
       "elfMachine": 62
     }
   },
   "host": {
     "linux-x86_64": {
-      "file": "litert_lm_api-0.19.0-py3-none-manylinux_2_27_x86_64.whl",
-      "url": "https://files.pythonhosted.org/packages/73/07/f2817c145fd04983607d830259e620700638a426ed7b9dda50722a737c90/litert_lm_api-0.19.0-py3-none-manylinux_2_27_x86_64.whl",
-      "sha256": "c5a8a9538acffbd01530eab812424c0e96a2c193b4b16b8f8df630a8d346be76",
+      "file": "litert_lm_api-0.20.1-py3-none-manylinux_2_27_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/7a/b0/69594fa624a639dee809399a21083b5f7e84c50d7a29ea60898f4abaaa69/litert_lm_api-0.20.1-py3-none-manylinux_2_27_x86_64.whl",
+      "sha256": "223592766f7ad3495bcdafa3a02fe339b0af6541d2d1bf9ff22dbded63eeea60",
       "member": "litert_lm/liblitert-lm.so",
-      "librarySha256": "35175c60e0a9becef03b53fd0b3fc0ce3d25a0aa71168f13483ec9d59a9a6465",
+      "librarySha256": "6f43463382314cd6fb20467f42fc0b4393e5a72b15e01d65695b537941775d63",
       "elfMachine": 62
     },
     "macos-aarch64": {
-      "file": "litert_lm_api-0.19.0-py3-none-macosx_12_0_arm64.whl",
-      "url": "https://files.pythonhosted.org/packages/ce/a1/8686d7c8323d15680c9d3c0a950c6349c03390d4f2c69180095075a1587c/litert_lm_api-0.19.0-py3-none-macosx_12_0_arm64.whl",
-      "sha256": "6f2a517266fe4dcac451ce8f41c45c02ef08078a6589e5e0253197937e1f70a5",
+      "file": "litert_lm_api-0.20.1-py3-none-macosx_12_0_arm64.whl",
+      "url": "https://files.pythonhosted.org/packages/14/62/8f3d2e5c4b98c99f1bb944f920e87357ca0c4d57122d5a631df4785be31e/litert_lm_api-0.20.1-py3-none-macosx_12_0_arm64.whl",
+      "sha256": "96ed0e54b12fdde888aad2fa4894fcf7a6de292d09f796d84ace025ab7f6876e",
       "member": "litert_lm/liblitert-lm.dylib",
-      "librarySha256": "0e1eba3a125295322af745502fdfb3f76c57b012696c20744764e83b51baec9e",
+      "librarySha256": "96e9685684dce85a0aef187f7a7380e040b399287f74654283f4be9e423bf09a",
       "elfMachine": null
     },
     "windows-x86_64": {
-      "file": "litert_lm_api-0.19.0-py3-none-win_amd64.whl",
-      "url": "https://files.pythonhosted.org/packages/dc/aa/a987eeb80356d7b8550bd6826350cd9b4d1b84ab5d2925d53822b2e23d16/litert_lm_api-0.19.0-py3-none-win_amd64.whl",
-      "sha256": "95d586194883daf7f298be7b97fe1ca16fc7b1c2839d08a7e182b1da48156d63",
+      "file": "litert_lm_api-0.20.1-py3-none-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/24/5d/24b50a599dd4e3eda6417bcbfce7484daa8f82aeb84472bbb014c05e9f34/litert_lm_api-0.20.1-py3-none-win_amd64.whl",
+      "sha256": "beac943e792079065eced3e6852a3bcc9dcb66503e2c98cc4f62e53a3bd73acf",
       "member": "litert_lm/litert-lm.dll",
-      "librarySha256": "aece59d4d7939ac551c5f05bb520185553ba594e2a41d3003499fb1adcf2a7dc",
+      "librarySha256": "dc747203de1e2413817719945b028bf82c05d31d6fcf0982f3855c3766c8a6c9",
       "elfMachine": null
     }
   }

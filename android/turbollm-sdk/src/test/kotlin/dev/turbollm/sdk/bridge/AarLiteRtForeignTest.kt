@@ -74,7 +74,8 @@ class AarLiteRtForeignTest {
             events.dropLast(1),
         )
         val done = assertIs<CoreEngineEvent.Done>(events.last())
-        assertEquals(5, done.completionTokens)
+        assertEquals(2, done.completionTokens)
+        assertEquals(13, done.promptTokens)
     }
 
     @Test

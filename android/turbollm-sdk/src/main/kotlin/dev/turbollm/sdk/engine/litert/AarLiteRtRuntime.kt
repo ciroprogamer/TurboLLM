@@ -4,6 +4,8 @@ import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
+import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
@@ -23,6 +25,7 @@ internal object AarLiteRtRuntime : LiteRtRuntime {
 
     override fun open(config: LiteRtModelConfig): LiteRtModel = unavailableUnlessLinkable {
         File(config.cacheDir).mkdirs()
+        measurePrefill()
         val engine = AarEngine(
             EngineConfig(
                 modelPath = config.path,
@@ -33,6 +36,16 @@ internal object AarLiteRtRuntime : LiteRtRuntime {
         )
         initialised(engine)
         AarModel(engine)
+    }
+
+    /**
+     * The benchmark is LiteRT's only account of a reply's prefill: the first chunk comes after setup and a first
+     * decode step too (on the desktop library, 974 ms for a prefill it timed at 620). A process-wide flag, read when an
+     * engine is created.
+     */
+    @OptIn(ExperimentalApi::class)
+    private fun measurePrefill() {
+        ExperimentalFlags.enableBenchmark = true
     }
 
     private fun initialised(engine: AarEngine) {
@@ -93,6 +106,12 @@ private class AarConversation(private val conversation: Conversation) : LiteRtCo
         conversation.sendMessageAsync(userTurn).map { chunk -> chunk.toChunk() }
 
     override fun tokenCount(): Int = conversation.getTokenCount()
+
+    /** A benchmark that cannot be read is no reason to fail a reply that finished. */
+    @OptIn(ExperimentalApi::class)
+    override fun benchmark(): LiteRtBenchmark? = runCatching { conversation.getBenchmarkInfo() }
+        .getOrNull()
+        ?.let { LiteRtBenchmark(it.lastPrefillTokenCount, it.lastPrefillTokensPerSecond, it.lastDecodeTokenCount) }
 
     override fun cancel() = conversation.cancelProcess()
 

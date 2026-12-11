@@ -1,4 +1,4 @@
-//! The LiteRT-LM engine on the real 0.19.0 library and a real model, on the CPU, driven through
+//! The LiteRT-LM engine on the real 0.20.1 library and a real model, on the CPU, driven through
 //! the manager as a host drives it (arch 9, "LiteRT-LM CPU: load a tiny `.litertlm`, stream,
 //! thinking channel, cancel, close"). `TURBOLLM_LITERT_LIB` names the library
 //! (`cargo xtask fetch-litert --host`) and `TURBOLLM_TEST_LITERTLM` a small model
@@ -328,6 +328,7 @@ impl Host {
             context_size: Some(CONTEXT_SIZE),
             threads: Some(THREADS),
             backend: Backend::Cpu,
+            llama: Default::default(),
         }
     }
 }

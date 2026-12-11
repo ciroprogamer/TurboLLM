@@ -34,9 +34,23 @@ internal interface LiteRtConversation : AutoCloseable {
     /** Tokens in the conversation's KV cache, prefill and decode together. */
     fun tokenCount(): Int
 
+    /** LiteRT's own account of the last reply, read once it ended; null when it has none. */
+    fun benchmark(): LiteRtBenchmark?
+
     /** Stops an in-flight reply; what the reply's flow does next is undocumented. */
     fun cancel()
 }
+
+/**
+ * LiteRT's own count and speed for a reply's prefill: one step for the system prompt, the history and the user turn
+ * together (on the desktop library, 70 tokens for all three of a two-turn chat); and its count of the tokens it then
+ * generated, thinking included (0 when it does not say).
+ */
+internal data class LiteRtBenchmark(
+    val prefillTokens: Int,
+    val prefillTokensPerSecond: Double,
+    val decodeTokens: Int = 0,
+)
 
 /**
  * One streamed piece of a reply: [text] is answer text, [thought] is the model's thinking (LiteRT-LM's

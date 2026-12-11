@@ -39,8 +39,8 @@ pub type SharedCalls = Arc<dyn LiteRtCalls + Send + Sync>;
 /// stand in a scripted one.
 pub type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
 
-/// Where the backend reports what a host log should keep: the library file it loaded. The Android
-/// core sends it to logcat (QA H-8); desktop cores write it nowhere.
+/// Where the backend reports what a host log should keep: the library file it loaded, and each reply's own account
+/// of its tokens and times. The Android core sends it to logcat (QA H-8); desktop cores write it nowhere.
 pub type LiteRtLog = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// An opened library's calls, and the file they came from.
@@ -128,7 +128,12 @@ impl NativeBackend for LiteRtBackend {
         spec: &LoadSpec,
         _ctl: &LoadControl,
     ) -> Result<(LiteRtModel, ModelInfo), EngineError> {
-        LiteRtModel::open(self.library()?, spec, Arc::clone(&self.clock))
+        LiteRtModel::open(
+            self.library()?,
+            spec,
+            Arc::clone(&self.clock),
+            Arc::clone(&self.log),
+        )
     }
 }
 

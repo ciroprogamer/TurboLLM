@@ -2,7 +2,7 @@
 //! `cargo xtask fetch-litert` stages as `libturbollm_core_litertlm.so`, and `LiteRtCalls`, the
 //! calls as a model makes them, so tests can stand in a fake.
 //!
-//! The function types are written from the 0.19.0 headers in `vendor/litert_lm/c` (no bindgen):
+//! The function types are written from the 0.20.1 headers in `vendor/litert_lm/c` (no bindgen):
 //! every call but the stream callback and the error reporter returns a `LiteRtLmStatusCode` and
 //! hands a created object back through an out pointer.
 
@@ -137,6 +137,9 @@ pub struct BenchmarkTurn {
 pub struct Benchmark {
     pub prefill: Vec<BenchmarkTurn>,
     pub decode: Vec<BenchmarkTurn>,
+    /// The tokens the conversation held once the reply ended, read with the benchmark: its prompt and its reply
+    /// (on a desktop CPU, exactly the prefill and decode counts added up). 0 when the read failed.
+    pub held_tokens: u32,
 }
 
 /// A live `LiteRtLmEngine`. Only `LiteRtCalls::create_engine` makes one and only `delete_engine`
@@ -241,7 +244,7 @@ impl LiteRtApi {
     }
 
     pub fn resolve(library: Library) -> Result<LiteRtApi, EngineError> {
-        // SAFETY: `Table`'s types are the 0.19.0 headers' signatures; the pointers are used only
+        // SAFETY: `Table`'s types are the 0.20.1 headers' signatures; the pointers are used only
         // while `_library` keeps the library loaded.
         let table = unsafe { Table::resolve(&library) }?;
         Ok(LiteRtApi {
@@ -596,8 +599,8 @@ impl LiteRtApi {
         }
     }
 
-    /// The tokens the conversation holds, read before the user turn is sent, when nothing runs on it
-    /// (Kotlin's `LiteRtReply.kt:39`). A count is no reason to fail a reply, so a failed read is 0.
+    /// The tokens the conversation holds, read when nothing runs on it: before the user turn is sent (Kotlin's
+    /// `LiteRtReply.kt:39`), and after the final chunk. A count is no reason to fail a reply, so a failed read is 0.
     fn count_tokens(&self, conversation: &ConversationHandle) -> u32 {
         let mut count = 0;
         let status =
@@ -616,6 +619,7 @@ impl LiteRtApi {
             delete: t.benchmark_info_delete,
         };
         Ok(Benchmark {
+            held_tokens: self.count_tokens(conversation),
             prefill: self.benchmark_turns(
                 info.raw,
                 t.benchmark_info_get_num_prefill_turns,

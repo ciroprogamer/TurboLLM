@@ -142,7 +142,7 @@ if (packageEngines) {
     }
 }
 
-// The LiteRT-LM runtime (arch 2.8, ADR-482): Google's litert-lm-api 0.19.0 wheel library, sha256-pinned, staged
+// The LiteRT-LM runtime (arch 2.8, ADR-482): Google's litert-lm-api 0.20.1 wheel library, sha256-pinned, staged
 // byte-identical as libturbollm_core_litertlm.so (never as liblitert-lm.so, the name the app's opt-in server ships,
 // ADR-432). It joins the library only when turbollm.engines is true, like the llama libraries.
 val litertJniLibs = layout.buildDirectory.dir("litertJniLibs")

@@ -147,19 +147,69 @@ class LiteRtLmEngineFakeRuntimeTest {
     }
 
     @Test
-    fun aReplyStreamsEachChunkAsTextThenDoneWithTheTokenCountDeltas() = runBlocking {
-        liteRt.chunks = listOf(LiteRtChunk(text = "Hel"), LiteRtChunk(text = "lo"))
-        liteRt.tokensBeforeReply = 10
-        liteRt.tokensAfterReply = 15
+    fun aReplyStreamsEachChunkAsTextThenDoneCountingItsPiecesAsTheGeneratedTokens() = runBlocking {
+        liteRt.chunks = listOf(LiteRtChunk(thought = "Hm."), LiteRtChunk(text = "Hel"), LiteRtChunk(text = "lo"))
+        // A fresh conversation holds nothing until the send; at the end it holds the prompt and the reply.
+        liteRt.tokensBeforeReply = 0
+        liteRt.tokensAfterReply = 942
         engine.load(spec())
 
         val events = withTimeout(WAIT_MILLIS) { engine.generate(QUESTION, UNSET).toList() }
 
-        assertEquals(listOf(CoreEngineEvent.Text("Hel"), CoreEngineEvent.Text("lo")), events.pieces())
+        assertEquals(listOf(CoreEngineEvent.Reasoning("Hm."), CoreEngineEvent.Text("Hel"), CoreEngineEvent.Text("lo")), events.pieces())
         val done = events.last() as CoreEngineEvent.Done
         assertEquals(CoreFinishReason.STOP, done.reason)
+        assertEquals(939, done.promptTokens)
+        assertEquals(3, done.completionTokens)
+    }
+
+    @Test
+    fun thePromptAndItsTimeAreLiteRtsOwnBenchmarkWhenItHasOne() = runBlocking {
+        liteRt.chunks = listOf(LiteRtChunk(thought = "Hm."), LiteRtChunk(text = "Hi"))
+        liteRt.tokensBeforeReply = 0
+        liteRt.tokensAfterReply = 942
+        liteRt.benchmark = LiteRtBenchmark(prefillTokens = 900, prefillTokensPerSecond = 300.0)
+        liteRt.prefillMillis = 4000
+        liteRt.generationMillis = 1000
+        engine.load(spec())
+
+        val done = withTimeout(WAIT_MILLIS) { engine.generate(QUESTION, UNSET).toList() }.last() as CoreEngineEvent.Done
+
+        assertEquals(900, done.promptTokens)
+        assertEquals(3000.0, done.promptMs, 0.0)
+        assertEquals(2, done.completionTokens)
+        assertEquals(1000.0, done.genMs, 0.0)
+    }
+
+    @Test
+    fun aBenchmarkWithoutAPrefillLeavesThePromptToTheConversationsCountAndTheClock() = runBlocking {
+        liteRt.chunks = listOf(LiteRtChunk(text = "Hel"), LiteRtChunk(text = "lo"))
+        liteRt.tokensBeforeReply = 0
+        liteRt.tokensAfterReply = 42
+        liteRt.prefillMillis = 30
+        for (empty in listOf(LiteRtBenchmark(0, 300.0), LiteRtBenchmark(40, 0.0))) {
+            liteRt.benchmark = empty
+            engine.load(spec())
+
+            val done = withTimeout(WAIT_MILLIS) { engine.generate(QUESTION, UNSET).toList() }.last() as CoreEngineEvent.Done
+
+            assertEquals("$empty", 40, done.promptTokens)
+            assertEquals("$empty", 30.0, done.promptMs, 0.0)
+            engine.unload()
+        }
+    }
+
+    @Test
+    fun thePromptIsNeverLessThanWhatTheConversationHeldBeforeTheSend() = runBlocking {
+        liteRt.chunks = listOf(LiteRtChunk(text = "Hel"), LiteRtChunk(text = "lo"))
+        liteRt.tokensBeforeReply = 10
+        liteRt.tokensAfterReply = 11
+        engine.load(spec())
+
+        val done = withTimeout(WAIT_MILLIS) { engine.generate(QUESTION, UNSET).toList() }.last() as CoreEngineEvent.Done
+
         assertEquals(10, done.promptTokens)
-        assertEquals(5, done.completionTokens)
+        assertEquals(2, done.completionTokens)
     }
 
     @Test
@@ -232,8 +282,7 @@ class LiteRtLmEngineFakeRuntimeTest {
 
     @Test
     fun aReplyThatUsesAllItsMaxTokensEndsWithLength() = runBlocking {
-        liteRt.tokensBeforeReply = 10
-        liteRt.tokensAfterReply = 15
+        liteRt.chunks = List(5) { LiteRtChunk(text = "a") }
         engine.load(spec())
 
         val done = withTimeout(WAIT_MILLIS) {
@@ -243,10 +292,24 @@ class LiteRtLmEngineFakeRuntimeTest {
         assertEquals(CoreFinishReason.LENGTH, done.reason)
     }
 
+    // A chunk can carry several tokens: counting chunks reported 3 generated tokens for a reply that used all 8.
+    @Test
+    fun theGeneratedTokensAreLiteRtsOwnCountSoAReplyOfMultiTokenChunksStillEndsWithLength() = runBlocking {
+        liteRt.chunks = List(3) { LiteRtChunk(text = "two words") }
+        liteRt.benchmark = LiteRtBenchmark(prefillTokens = 12, prefillTokensPerSecond = 300.0, decodeTokens = 8)
+        engine.load(spec())
+
+        val done = withTimeout(WAIT_MILLIS) {
+            engine.generate(QUESTION, UNSET.copy(maxTokens = 8)).toList()
+        }.last() as CoreEngineEvent.Done
+
+        assertEquals(8, done.completionTokens)
+        assertEquals(CoreFinishReason.LENGTH, done.reason)
+    }
+
     @Test
     fun aReplyShorterThanItsMaxTokensEndsWithStop() = runBlocking {
-        liteRt.tokensBeforeReply = 10
-        liteRt.tokensAfterReply = 15
+        liteRt.chunks = List(5) { LiteRtChunk(text = "a") }
         engine.load(spec())
 
         val done = withTimeout(WAIT_MILLIS) {

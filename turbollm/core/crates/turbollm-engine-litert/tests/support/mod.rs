@@ -40,8 +40,10 @@ pub fn spec(context_size: Option<u32>, threads: u32, backend: Backend) -> LoadSp
         path: PathBuf::from(MODEL),
         context_size,
         threads,
+        requested_threads: None,
         backend,
         cache_dir: PathBuf::from(CACHE),
+        llama: Default::default(),
     }
 }
 
@@ -93,6 +95,7 @@ pub fn target(backend: Backend) -> LoadTarget {
         context_size: Some(1024),
         threads: Some(4),
         backend,
+        llama: Default::default(),
     }
 }
 
@@ -106,6 +109,20 @@ pub async fn load(manager: &EngineManager) {
 /// A manager with the model loaded over `fake`.
 pub async fn loaded(fake: &Arc<FakeLiteRt>) -> EngineManager {
     let manager = manager_over(fake);
+    load(&manager).await;
+    manager
+}
+
+/// A manager with the model loaded over `fake`, whose backend writes its log lines into `lines`.
+pub async fn loaded_logging_to(
+    fake: &Arc<FakeLiteRt>,
+    lines: &Arc<std::sync::Mutex<Vec<String>>>,
+) -> EngineManager {
+    let sink = Arc::clone(lines);
+    let backend = backend(fake).with_log(Arc::new(move |line| {
+        sink.lock().unwrap().push(line.to_owned());
+    }));
+    let manager = litert_manager::manager_over(backend, Duration::ZERO, PathBuf::from(CACHE));
     load(&manager).await;
     manager
 }

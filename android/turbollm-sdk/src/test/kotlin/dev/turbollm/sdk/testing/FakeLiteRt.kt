@@ -1,6 +1,7 @@
 package dev.turbollm.sdk.testing
 
 import dev.turbollm.sdk.engine.litert.LiteRtBackend
+import dev.turbollm.sdk.engine.litert.LiteRtBenchmark
 import dev.turbollm.sdk.engine.litert.LiteRtChunk
 import dev.turbollm.sdk.engine.litert.LiteRtConversation
 import dev.turbollm.sdk.engine.litert.LiteRtModel
@@ -29,6 +30,7 @@ internal class FakeLiteRt(val clock: SteppingClock = SteppingClock()) : LiteRtRu
     var chunks = listOf(LiteRtChunk(text = "Hello"))
     var tokensBeforeReply = 10
     var tokensAfterReply = 15
+    var benchmark: LiteRtBenchmark? = null
     var prefillMillis = 0L
     var generationMillis = 0L
     var endlessReply = false
@@ -109,6 +111,8 @@ internal class FakeLiteRt(val clock: SteppingClock = SteppingClock()) : LiteRtRu
             record("tokenCount")
             return if (replied) tokensAfterReply else tokensBeforeReply
         }
+
+        override fun benchmark(): LiteRtBenchmark? = benchmark
 
         override fun cancel() {
             happened("cancel")

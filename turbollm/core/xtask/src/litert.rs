@@ -910,12 +910,12 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_pins_are_litert_lm_0_19_0_and_both_android_libraries_are_fully_pinned() {
+    fn the_shipped_pins_are_litert_lm_0_20_1_and_both_android_libraries_are_fully_pinned() {
         let runtime = shipped_runtime();
-        assert_eq!(runtime.version, "0.19.0");
+        assert_eq!(runtime.version, "0.20.1");
         for (abi, machine) in [("arm64-v8a", ARM64), ("x86_64", X86_64)] {
             let pin = &runtime.android[abi];
-            assert!(pin.file.contains("0.19.0") && pin.file.contains("android_23"));
+            assert!(pin.file.contains("0.20.1") && pin.file.contains("android_23"));
             assert_eq!(pin.member, MEMBER);
             assert_eq!(pin.elf_machine, Some(machine));
             assert_eq!(pin.sha256.len(), 64);
@@ -924,7 +924,7 @@ mod tests {
         let hosts: Vec<_> = runtime.host.keys().map(String::as_str).collect();
         assert_eq!(hosts, ["linux-x86_64", "macos-aarch64", "windows-x86_64"]);
         for pin in runtime.host.values() {
-            assert!(pin.file.contains("0.19.0"));
+            assert!(pin.file.contains("0.20.1"));
             assert!(pin.url.starts_with("https://files.pythonhosted.org/"));
             assert_eq!(pin.sha256.len(), 64);
         }

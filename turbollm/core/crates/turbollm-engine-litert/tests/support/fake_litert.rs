@@ -55,7 +55,7 @@ impl Piece {
     }
 }
 
-/// A benchmark of one prefill and one decode turn.
+/// A benchmark of one prefill and one decode turn, and a conversation that held both at the end, as on a desktop CPU.
 pub fn counters(
     prompt_tokens: usize,
     prompt_per_sec: f64,
@@ -71,6 +71,7 @@ pub fn counters(
             tokens: completion_tokens,
             tokens_per_sec: completion_per_sec,
         }],
+        held_tokens: u32::try_from(prompt_tokens + completion_tokens).unwrap(),
     }
 }
 

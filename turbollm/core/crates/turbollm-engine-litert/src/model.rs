@@ -10,7 +10,7 @@ use turbollm_engine::{
 };
 
 use crate::api::{ConversationHandle, EngineHandle, EngineSettings};
-use crate::{Clock, GPU_UNAVAILABLE_PREFIX, SharedCalls, reply};
+use crate::{Clock, GPU_UNAVAILABLE_PREFIX, LiteRtLog, SharedCalls, reply};
 
 /// The context a load without a size gets (`LiteRtLmEngine.kt:14`).
 const DEFAULT_CONTEXT_SIZE: u32 = 4096;
@@ -27,6 +27,7 @@ pub struct LiteRtModel {
     engine: Option<EngineHandle>,
     current: Arc<CurrentConversation>,
     clock: Clock,
+    log: LiteRtLog,
 }
 
 impl LiteRtModel {
@@ -34,6 +35,7 @@ impl LiteRtModel {
         calls: SharedCalls,
         spec: &LoadSpec,
         clock: Clock,
+        log: LiteRtLog,
     ) -> Result<(LiteRtModel, ModelInfo), EngineError> {
         let OpenedEngine {
             engine,
@@ -45,6 +47,7 @@ impl LiteRtModel {
             engine: Some(engine),
             current: Arc::default(),
             clock,
+            log,
         };
         let info = ModelInfo {
             context_size: context_size_of(spec),
@@ -72,6 +75,7 @@ impl NativeModel for LiteRtModel {
             engine,
             current: &self.current,
             clock: &self.clock,
+            log: &self.log,
         };
         reply::generate(&conversation, req, sink, abort)
     }

@@ -182,12 +182,23 @@ class OpenAiRoutesTest {
 
     @Test
     fun aRoleTheSdkDoesNotServeIsAnInvalidRequest() = routesTest {
-        val body = """{"model":"$MODEL_ID","messages":[{"role":"tool","content":"x"}]}"""
+        val body = """{"model":"$MODEL_ID","messages":[{"role":"developer","content":"x"}]}"""
 
         val response = authorizedPost("/v1/chat/completions", body)
 
         assertEquals(HttpStatusCode.BadRequest, response.status)
         assertEquals("invalid_request", errorCode(response))
+    }
+
+    @Test
+    fun aToolMessageOnAnEngineWithoutAServerIsRefusedByName() = routesTest {
+        val body = """{"model":"$MODEL_ID","messages":[{"role":"tool","content":"x","tool_call_id":"1"}]}"""
+
+        val response = authorizedPost("/v1/chat/completions", body)
+
+        assertEquals(HttpStatusCode.BadRequest, response.status)
+        assertEquals("unsupported_parameter", errorCode(response))
+        assertTrue(response.bodyAsText().contains(""""param":"messages[0].role""""))
     }
 
     @Test
@@ -204,7 +215,7 @@ class OpenAiRoutesTest {
 
         assertEquals(HttpStatusCode.NotFound, response.status)
         assertEquals(ContentType.Application.Json, response.contentType()?.withoutParameters())
-        val expected = """{"error":{"message":"This server does not serve embeddings, only chat completions.",""" +
+        val expected = """{"error":{"message":"The loaded model does not serve embeddings: only a GGUF model on llama.cpp serves them.",""" +
             """"type":"invalid_request_error","param":null,"code":"not_found"}}"""
         assertEquals(expected, response.bodyAsText())
     }
@@ -236,7 +247,8 @@ class OpenAiRoutesTest {
         val response = authorizedGet("/v1/nothing-here")
 
         assertEquals(HttpStatusCode.NotFound, response.status)
-        val expected = """{"error":{"message":"This server has no endpoint GET /v1/nothing-here.",""" +
+        val expected = """{"error":{"message":"This server has no endpoint GET /v1/nothing-here; with a GGUF """ +
+            """model loaded on llama.cpp, every llama-server path is served.",""" +
             """"type":"invalid_request_error","param":null,"code":"not_found"}}"""
         assertEquals(expected, response.bodyAsText())
     }
@@ -499,7 +511,7 @@ class OpenAiRoutesTest {
 
     private fun finishChunk() = chunkPrefix() + """"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],""" +
         """"timings":{"prompt_n":7,"prompt_ms":10.0,"predicted_n":3,"predicted_ms":30.0,""" +
-        """"predicted_per_second":100.0}}"""
+        """"predicted_per_second":100.0,"prompt_per_second":700.0}}"""
 
     private fun errorEventCoded(code: String, message: String? = null): String {
         val type = if (code == "engine_error") "server_error" else "invalid_request_error"

@@ -23,6 +23,7 @@ import dev.turbollm.sdk.models.LoadTargets
 import dev.turbollm.sdk.models.ModelManagerImpl
 import dev.turbollm.sdk.models.ModelStore
 import dev.turbollm.sdk.server.ControlRoutes
+import dev.turbollm.sdk.server.LlamaServerRelay
 import dev.turbollm.sdk.server.LocalServer
 import dev.turbollm.sdk.server.ModelListing
 import dev.turbollm.sdk.server.OpenAiRoutes
@@ -95,6 +96,13 @@ class TurboLLM private constructor(
     /** The engines this SDK build hosts. Catalog order is the preference order for by-format routing. */
     fun engines(): List<EngineInfo> = gateway.engines()
 
+    /**
+     * What llama-server prints for `--version` and then `--help`, for the llama.cpp this SDK runs: the options
+     * [LlamaSettings.args] takes (the few the app cannot allow are refused at load, by name). Null when [engine] does
+     * not run llama-server's engine, or cannot run on this device. The first call may open the engine's library.
+     */
+    suspend fun serverUsage(engine: EngineId = EngineId.LLAMA_CPP_CPU): String? = gateway.serverUsage(engine)
+
     suspend fun load(model: ModelRef, options: LoadOptions = LoadOptions()): LoadedModel =
         gateway.load(targets.of(model, options))
 
@@ -142,7 +150,8 @@ class TurboLLM private constructor(
 
     private fun installRoutes(route: Route) {
         ControlRoutes(gateway, targets, scope).install(route)
-        OpenAiRoutes(chatService, ModelListing(store) { gateway.state.value }).install(route)
+        val relay = LlamaServerRelay(gateway)
+        OpenAiRoutes(chatService, ModelListing(store) { gateway.state.value }, relay = relay).install(route)
     }
 
     private fun createModelManager(): ModelManager {

@@ -62,7 +62,7 @@ private fun systemInstructionOf(messages: List<ChatMessage>): String? =
 private fun turnOf(message: ChatMessage): LiteRtTurn? = when (message.role) {
     ChatRole.SYSTEM -> null
     ChatRole.USER -> LiteRtTurn(LiteRtRole.USER, message.text())
-    ChatRole.ASSISTANT -> LiteRtTurn(LiteRtRole.MODEL, message.text())
+    ChatRole.ASSISTANT, ChatRole.TOOL -> LiteRtTurn(LiteRtRole.MODEL, message.text())
 }
 
 private fun samplerOf(params: CoreGenerationParams) = LiteRtSampler(

@@ -6,8 +6,9 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
 /**
- * An OpenAI chat completion request. The refused fields (`tools` through `top_logprobs`) are captured only so
- * the request can be refused by name; they are never acted on.
+ * An OpenAI chat completion request. A model that serves llama-server's API ([dev.turbollm.sdk.LoadedModel.llamaServer])
+ * takes all of it, as llama-server does, and [extra] adds any other llama-server field (`min_p`, `grammar`,
+ * `repeat_penalty`, ...). On every other engine the fields from `tools` on are refused by name, never ignored.
  */
 @Serializable
 data class ChatCompletionRequest(
@@ -31,4 +32,8 @@ data class ChatCompletionRequest(
     val n: JsonElement? = null,
     val logprobs: JsonElement? = null,
     @SerialName("top_logprobs") val topLogprobs: JsonElement? = null,
+    /** llama-server's `return_progress`: a stream also reports the prefill's [PromptProgress], where the engine can. */
+    @SerialName("return_progress") val returnProgress: Boolean? = null,
+    /** More llama-server request fields, sent as they are; a field above with the same name is replaced. */
+    val extra: JsonObject? = null,
 )

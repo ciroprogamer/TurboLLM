@@ -2,6 +2,7 @@ package dev.turbollm.sdk.bridge
 
 import dev.turbollm.sdk.Backend
 import dev.turbollm.sdk.EngineId
+import dev.turbollm.sdk.LlamaSettings
 import dev.turbollm.sdk.ModelFormat
 import dev.turbollm.sdk.ModelRef
 import java.io.File
@@ -16,4 +17,5 @@ internal data class LoadTarget(
     val threads: Int?,
     val backend: Backend,
     val engine: EngineId,
+    val llama: LlamaSettings = LlamaSettings(),
 )

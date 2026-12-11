@@ -3,6 +3,7 @@ package dev.turbollm.sdk.chat
 import dev.turbollm.core.CoreGenerationParams
 import dev.turbollm.sdk.api.ChatCompletionRequest
 import dev.turbollm.sdk.api.ChatMessage
+import dev.turbollm.sdk.api.ChatRole
 import dev.turbollm.sdk.api.ContentPart
 import dev.turbollm.sdk.api.MessageContent
 import dev.turbollm.sdk.api.TurboLLMException.InvalidRequest
@@ -24,11 +25,14 @@ internal data class ValidChatRequest(
 )
 
 /**
- * Refuses what M1 cannot honour, by name, instead of ignoring it (architecture §4.2): tool calling, structured
- * output, `n > 1`, logprobs and non-text content. Out-of-range sampler values are invalid requests.
+ * For an engine with no server of its own (LiteRT-LM): refuses what it cannot honour, by name, instead of ignoring it
+ * (architecture §4.2): tool calling, structured output, `n > 1`, logprobs, llama-server's own fields and non-text
+ * content. Out-of-range sampler values are invalid requests. A model that serves llama-server's API is sent the request
+ * as it is, and llama-server checks it.
  */
 internal fun ChatCompletionRequest.validated(): ValidChatRequest {
     firstUnsupportedParameter()?.let { field -> throw unsupportedParameter(field) }
+    refuseToolMessages()
     refuseNonTextContent()
     checkRanges()
     return ValidChatRequest(messages, generationParams(), stop.orEmpty())
@@ -42,11 +46,31 @@ private fun ChatCompletionRequest.firstUnsupportedParameter(): String? = when {
     n.isPresent() && !n.isSingleChoice() -> "n"
     logprobs.isPresent() && !logprobs.isFalse() -> "logprobs"
     topLogprobs.isPresent() -> "top_logprobs"
+    !extra.isNullOrEmpty() -> "extra"
     else -> null
 }
 
-private fun unsupportedParameter(field: String) =
-    InvalidRequest(field, "The parameter '$field' is not supported.", InvalidRequest.Reason.UNSUPPORTED_PARAMETER)
+private fun unsupportedParameter(field: String) = InvalidRequest(
+    field,
+    "The parameter '$field' is not supported by the loaded model's engine; a GGUF model on llama.cpp takes it.",
+    InvalidRequest.Reason.UNSUPPORTED_PARAMETER,
+)
+
+private fun ChatCompletionRequest.refuseToolMessages() {
+    messages.forEachIndexed { index, message ->
+        val field = when {
+            message.role == ChatRole.TOOL -> "role"
+            message.toolCalls.isPresent() -> "tool_calls"
+            message.toolCallId != null -> "tool_call_id"
+            else -> return@forEachIndexed
+        }
+        throw InvalidRequest(
+            "messages[$index].$field",
+            "Tool messages are not supported by the loaded model's engine; a GGUF model on llama.cpp takes them.",
+            InvalidRequest.Reason.UNSUPPORTED_PARAMETER,
+        )
+    }
+}
 
 private fun ChatCompletionRequest.refuseNonTextContent() {
     messages.forEachIndexed { index, message ->
@@ -54,7 +78,8 @@ private fun ChatCompletionRequest.refuseNonTextContent() {
         if (unsupported != null) {
             throw InvalidRequest(
                 "messages[$index].content",
-                "Content parts of type '${unsupported.type}' are not supported; only text is.",
+                "Content parts of type '${unsupported.type}' are not supported by the loaded model's engine, only " +
+                    "text; a GGUF model on llama.cpp loaded with its projector (--mmproj) takes them.",
                 InvalidRequest.Reason.UNSUPPORTED_CONTENT,
             )
         }

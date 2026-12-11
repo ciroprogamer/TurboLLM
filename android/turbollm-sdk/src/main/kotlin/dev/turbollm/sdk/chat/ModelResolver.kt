@@ -22,11 +22,12 @@ import kotlinx.coroutines.withContext
 internal class ModelResolver(
     private val store: ModelStore,
     private val engines: EngineGateway,
-    private val autoLoadOnRequest: Boolean,
+    val autoLoadOnRequest: Boolean,
 ) {
     suspend fun resolve(model: String): LoadedModel = loadedModelNamed(model) ?: loadOnRequest(installedModel(model))
 
-    private suspend fun loadedModelNamed(model: String): LoadedModel? {
+    /** The loaded model when [model] names it; never loads. */
+    suspend fun loadedModelNamed(model: String): LoadedModel? {
         val loaded = (engines.state.value as? EngineState.Ready)?.model ?: return null
         return loaded.takeIf { model == it.id || model == it.path || realPathOf(model) == it.path }
     }

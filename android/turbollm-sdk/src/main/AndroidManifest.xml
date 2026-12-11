@@ -7,6 +7,10 @@
         <uses-native-library
             android:name="libOpenCL.so"
             android:required="false" />
+        <!-- Pixel phones list their OpenCL library under this name; llama.cpp's OpenCL loader tries it second. -->
+        <uses-native-library
+            android:name="libOpenCL-pixel.so"
+            android:required="false" />
         <uses-native-library
             android:name="libvndksupport.so"
             android:required="false" />

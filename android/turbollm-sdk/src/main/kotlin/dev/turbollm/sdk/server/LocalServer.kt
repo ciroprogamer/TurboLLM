@@ -11,6 +11,7 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
+import io.ktor.server.application.install
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import io.ktor.server.response.ApplicationSendPipeline
@@ -18,6 +19,7 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
+import io.ktor.server.websocket.WebSockets
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val HEALTH_BODY = """{"status":"ok"}"""
@@ -51,6 +53,7 @@ internal class LocalServer(
  * body. No CORS headers, ever.
  */
 internal fun Application.installLocalServer(policy: RequestPolicy, routes: Route.() -> Unit) {
+    install(WebSockets)
     intercept(ApplicationCallPipeline.Plugins) {
         policy.admit(call) { proceed() }
         finish()

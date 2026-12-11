@@ -6,6 +6,7 @@ import dev.turbollm.sdk.EngineId
 import dev.turbollm.sdk.EngineInfo
 import dev.turbollm.sdk.EngineKind
 import dev.turbollm.sdk.EngineState
+import dev.turbollm.sdk.LlamaSettings
 import dev.turbollm.sdk.LoadOptions
 import dev.turbollm.sdk.LoadedModel
 import dev.turbollm.sdk.ModelFormat
@@ -24,6 +25,8 @@ internal data class LoadRequest(
     val backend: BackendName = BackendName.AUTO,
     /** An engine id from `GET /sdk/v1/engines`; null routes by the file's format. */
     val engine: String? = null,
+    /** llama.cpp's settings; absent fields keep their defaults. */
+    val llama: LlamaSettings = LlamaSettings(),
 ) {
     fun modelRef(): ModelRef = when {
         model != null && path == null -> ModelRef.Installed(model)
@@ -36,6 +39,7 @@ internal data class LoadRequest(
         threads = threads,
         backend = backend.backend,
         engine = engine?.let(::EngineId),
+        llama = llama,
     )
 }
 
@@ -79,6 +83,8 @@ internal data class StatusModel(
     val contextSize: Int,
     val backend: BackendName,
     val notes: List<String>,
+    /** The model answers llama-server's HTTP API: every llama-server path on this server reaches it. */
+    val llamaServer: Boolean = false,
 )
 
 @Serializable
@@ -101,11 +107,14 @@ internal data class EngineEntry(
     val backends: List<BackendName>,
     val available: Boolean,
     val reason: String? = null,
+    /** What llama-server prints for --version and --help, for an engine that runs llama-server's own engine. */
+    val llamaServerHelp: String? = null,
 )
 
-internal fun engineListReply(engines: List<EngineInfo>) = EngineListReply(data = engines.map(EngineInfo::toEngineEntry))
+internal fun engineListReply(engines: List<EngineInfo>, usages: Map<EngineId, String> = emptyMap()) =
+    EngineListReply(data = engines.map { it.toEngineEntry(usages[it.id]) })
 
-private fun EngineInfo.toEngineEntry() = EngineEntry(
+private fun EngineInfo.toEngineEntry(usage: String?) = EngineEntry(
     id = id.value,
     name = name,
     kind = kind,
@@ -113,6 +122,7 @@ private fun EngineInfo.toEngineEntry() = EngineEntry(
     backends = backends.map(Backend::wireName),
     available = availability == EngineAvailability.Available,
     reason = (availability as? EngineAvailability.Unavailable)?.reason,
+    llamaServerHelp = usage,
 )
 
 /** The status of [state], with [busy] and [queued] read live from the generation gate rather than the snapshot. */
@@ -132,6 +142,7 @@ private fun LoadedModel.toStatusModel() = StatusModel(
     contextSize = contextSize,
     backend = backend.wireName(),
     notes = notes,
+    llamaServer = llamaServer,
 )
 
 private fun Backend.wireName() = BackendName.entries.single { it.backend == this }

@@ -7,6 +7,12 @@ import dev.turbollm.core.CoreEngineInfo
 import dev.turbollm.core.CoreEngineKind
 import dev.turbollm.core.CoreEngineState
 import dev.turbollm.core.CoreFinishReason
+import dev.turbollm.core.CoreFlashAttention
+import dev.turbollm.core.CoreKvAllocation
+import dev.turbollm.core.CoreKvCacheType
+import dev.turbollm.core.CoreLlamaGpuApi
+import dev.turbollm.core.CoreLlamaMode
+import dev.turbollm.core.CoreLlamaSettings
 import dev.turbollm.core.CoreLoadTarget
 import dev.turbollm.core.CoreLoadedModel
 import dev.turbollm.core.CoreMessageContent
@@ -19,6 +25,12 @@ import dev.turbollm.sdk.EngineInfo
 import dev.turbollm.sdk.EngineKind
 import dev.turbollm.sdk.EngineState
 import dev.turbollm.sdk.FinishReason
+import dev.turbollm.sdk.FlashAttention
+import dev.turbollm.sdk.KvAllocation
+import dev.turbollm.sdk.KvCacheType
+import dev.turbollm.sdk.LlamaGpuApi
+import dev.turbollm.sdk.LlamaMode
+import dev.turbollm.sdk.LlamaSettings
 import dev.turbollm.sdk.LoadedModel
 import dev.turbollm.sdk.ModelFormat
 import dev.turbollm.sdk.ModelRef
@@ -69,7 +81,7 @@ internal fun CoreFinishReason.toPublic() = when (this) {
 internal fun FinishReason.toCoreOrNull() = when (this) {
     FinishReason.STOP -> CoreFinishReason.STOP
     FinishReason.LENGTH -> CoreFinishReason.LENGTH
-    FinishReason.CANCELLED -> null
+    FinishReason.CANCELLED, FinishReason.TOOL_CALLS -> null
 }
 
 internal fun ModelRef.toCore(): Pair<CoreModelRefKind, String> = when (this) {
@@ -91,6 +103,7 @@ internal fun CoreLoadedModel.toPublic() = LoadedModel(
     backend = backend.toPublic(),
     notes = notes,
     engineId = EngineId(engineId),
+    llamaServer = serves,
 )
 
 internal fun CoreEngineInfo.toPublic() = EngineInfo(
@@ -129,10 +142,11 @@ internal fun CoreEngineState.occupancy(): Occupancy = when (this) {
 
 internal fun ChatMessage.toCore() = CoreChatMessage(role.toCore(), content.toCore())
 
+/** [ChatRole.TOOL] never gets here: the request validation refuses it for an engine with no server of its own. */
 private fun ChatRole.toCore() = when (this) {
     ChatRole.SYSTEM -> CoreChatRole.SYSTEM
     ChatRole.USER -> CoreChatRole.USER
-    ChatRole.ASSISTANT -> CoreChatRole.ASSISTANT
+    ChatRole.ASSISTANT, ChatRole.TOOL -> CoreChatRole.ASSISTANT
 }
 
 /** Parts that are not text are dropped here: the request validation has already refused them by name. */
@@ -153,5 +167,44 @@ internal fun LoadTarget.toCore(): CoreLoadTarget {
         contextSize = contextSize,
         threads = threads,
         backend = backend.toCore(),
+        llama = llama.toCore(),
     )
+}
+
+internal fun LlamaSettings.toCore() = CoreLlamaSettings(
+    mode = when (mode) {
+        LlamaMode.AUTO -> CoreLlamaMode.AUTO
+        LlamaMode.CPU -> CoreLlamaMode.CPU
+        LlamaMode.HYBRID -> CoreLlamaMode.HYBRID
+        LlamaMode.GPU -> CoreLlamaMode.GPU
+    },
+    gpuApi = when (gpuApi) {
+        LlamaGpuApi.AUTO -> CoreLlamaGpuApi.AUTO
+        LlamaGpuApi.OPENCL -> CoreLlamaGpuApi.OPEN_CL
+        LlamaGpuApi.VULKAN -> CoreLlamaGpuApi.VULKAN
+    },
+    gpuLayers = gpuLayers,
+    kvAllocation = when (kvAllocation) {
+        KvAllocation.DEFAULT -> CoreKvAllocation.DEFAULT
+        KvAllocation.GROW -> CoreKvAllocation.GROW
+        KvAllocation.FULL -> CoreKvAllocation.FULL
+    },
+    kvTypeK = kvTypeK.toCore(),
+    kvTypeV = kvTypeV.toCore(),
+    flashAttention = when (flashAttention) {
+        FlashAttention.AUTO -> CoreFlashAttention.AUTO
+        FlashAttention.OFF -> CoreFlashAttention.OFF
+        FlashAttention.ON -> CoreFlashAttention.ON
+    },
+    batchSize = batchSize,
+    repack = repack,
+    draftModel = draftModel,
+    draftMax = draftMax,
+    args = args,
+)
+
+private fun KvCacheType.toCore() = when (this) {
+    KvCacheType.F16 -> CoreKvCacheType.F16
+    KvCacheType.Q8_0 -> CoreKvCacheType.Q8_0
+    KvCacheType.Q4_0 -> CoreKvCacheType.Q4_0
 }

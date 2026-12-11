@@ -27,8 +27,11 @@ internal val MISDIRECTED_REQUEST =
     transportRefusal(421, "misdirected_request", "The Host header does not name this server.")
 internal val UNSUPPORTED_MEDIA_TYPE =
     transportRefusal(415, "unsupported_media_type", "The request body must be application/json.")
-internal val REQUEST_TOO_LARGE =
-    transportRefusal(413, "request_too_large", "The request body is larger than 8 MiB.")
+internal val REQUEST_TOO_LARGE = transportRefusal(
+    413,
+    "request_too_large",
+    "The request body is larger than ${MAX_REQUEST_BODY_BYTES / (1024 * 1024)} MiB.",
+)
 
 internal fun TurboLLMException.toErrorReply(): ErrorReply = ErrorReply(
     status = HttpStatusCode.fromValue(httpStatus),
@@ -59,8 +62,9 @@ internal fun unroutedCallReply(status: HttpStatusCode, method: HttpMethod, path:
     }
 
 private fun noEndpointMessage(method: HttpMethod, path: String): String = when (path) {
-    EMBEDDINGS_PATH -> "This server does not serve embeddings, only chat completions."
-    else -> "This server has no endpoint ${method.value} $path."
+    EMBEDDINGS_PATH -> "The loaded model does not serve embeddings: only a GGUF model on llama.cpp serves them."
+    else -> "This server has no endpoint ${method.value} $path; with a GGUF model loaded on llama.cpp, every " +
+        "llama-server path is served."
 }
 
 private fun transportRefusal(status: Int, code: String, message: String) = ErrorReply(

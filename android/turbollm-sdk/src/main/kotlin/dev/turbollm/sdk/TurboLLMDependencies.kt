@@ -3,6 +3,8 @@ package dev.turbollm.sdk
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Build
+import android.system.ErrnoException
+import android.system.Os
 import dev.turbollm.sdk.bridge.EngineSetup
 import dev.turbollm.sdk.internal.Clock
 import dev.turbollm.sdk.internal.DebugFaults
@@ -18,6 +20,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 
 private const val CACHE_FOLDER = "turbollm"
+private const val GPU_CACHE_FOLDER = "llama-gpu"
 private const val DEBUG_FAULTS_FOLDER = "turbollm-sdk-debug"
 
 /**
@@ -43,6 +46,7 @@ internal class TurboLLMDependencies(
 
         fun forAndroid(context: Context): TurboLLMDependencies {
             val faults = debugFaultsOf(context)
+            keepGpuCaches(File(context.cacheDir, GPU_CACHE_FOLDER))
             return TurboLLMDependencies(
                 engines = productionEngines(context.applicationInfo.nativeLibraryDir, faults),
                 fetcher = UrlConnectionFetcher(),
@@ -64,6 +68,27 @@ internal class TurboLLMDependencies(
          */
         fun productionEngines(nativeLibraryDir: String?, faults: DebugFaults): EngineSetup =
             EngineSetup.Native(nativeLibraryDir, faults)
+
+        /**
+         * Where llama.cpp's GPU backends keep their compiled kernels and pipelines (the llama.cpp fork's
+         * docs/android-fork-guide.md, 4.1 and 4.3). An app process has no temp directory it can write, so without
+         * these every GPU load compiles each kernel again. Set before the first load registers the backends; a
+         * value already in the environment wins.
+         */
+        private fun keepGpuCaches(root: File) {
+            for ((variable, folder) in listOf(
+                "GGML_OPENCL_KERNEL_CACHE_DIR" to "cl-cache",
+                "GGML_VK_PIPELINE_CACHE_DIR" to "vk-cache",
+            )) {
+                val dir = File(root, folder)
+                dir.mkdirs()
+                try {
+                    Os.setenv(variable, dir.absolutePath, false)
+                } catch (_: ErrnoException) {
+                    // Without the variable the backend only loses its cache.
+                }
+            }
+        }
 
         private fun debugFaultsOf(context: Context) = DebugFaults.read(
             File(context.filesDir, DEBUG_FAULTS_FOLDER),

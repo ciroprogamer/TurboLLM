@@ -36,6 +36,8 @@ internal class UnavailableEngines(private val unavailable: CoreAvailability.Unav
     override fun generate(messages: List<ChatMessage>, params: CoreGenerationParams): Flow<GenerationEvent> =
         flow { throw TurboLLMException.ModelNotLoaded() }
 
+    override suspend fun serve(call: ServeCall): ServedReply = throw TurboLLMException.ModelNotLoaded()
+
     override fun engines(): List<EngineInfo> = unavailable.engines()
 
     /** The refusals of the real catalog, in its order: unknown engine, wrong format, then why it cannot run. */

@@ -7,6 +7,7 @@ import dev.turbollm.sdk.EngineState
 import dev.turbollm.sdk.LoadedModel
 import dev.turbollm.sdk.ModelFormat
 import dev.turbollm.sdk.api.ChatMessage
+import dev.turbollm.sdk.api.TurboLLMException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -37,7 +38,26 @@ internal interface EngineGateway {
     /** Cold: nothing starts until it is collected. Cancelling the collector cancels the generation. */
     fun generate(messages: List<ChatMessage>, params: CoreGenerationParams): Flow<GenerationEvent>
 
+    /**
+     * Passes [call] to the loaded model's own server ([dev.turbollm.sdk.LoadedModel.llamaServer]), outside the
+     * generation gate: llama-server schedules its own requests. Cancelling the caller before the reply stops the request.
+     */
+    suspend fun serve(call: ServeCall): ServedReply
+
+    /**
+     * A WebSocket session with the loaded model's own server for [call]'s path (llama-server's `/v1/realtime`, its one
+     * socket); only the path, query and headers are read.
+     */
+    suspend fun openSocket(call: ServeCall): ServedSocket =
+        throw TurboLLMException.EngineFailure("The loaded model's engine serves no WebSocket.")
+
     fun engines(): List<EngineInfo>
+
+    /**
+     * What llama-server prints for `--version` and then `--help`, when [engine] runs llama-server's own engine: the
+     * options [dev.turbollm.sdk.LlamaSettings.args] takes. Null for any other engine, or when it cannot run here.
+     */
+    suspend fun serverUsage(engine: EngineId): String? = null
 
     /** The engine a model of [format] loads on, or the refusal; [requested] pins an engine. */
     fun resolve(format: ModelFormat, requested: EngineId?): EngineId

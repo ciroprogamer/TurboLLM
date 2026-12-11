@@ -17,6 +17,8 @@ import dev.turbollm.sdk.internal.Clock
 import dev.turbollm.sdk.models.LoadTargets
 import dev.turbollm.sdk.models.ModelStore
 import dev.turbollm.sdk.testing.FakeBackend
+import dev.turbollm.sdk.testing.FakeServedReply
+import dev.turbollm.sdk.testing.FakeServingGateway
 import dev.turbollm.sdk.testing.FakeBackend.Step
 import dev.turbollm.sdk.testing.GIVE_UP_MILLIS
 import dev.turbollm.sdk.testing.TestEngines
@@ -112,6 +114,32 @@ class ClientDisconnectOverSocketTest {
 
         assertTrue("the gate was freed ${freedAfter}ms after the client left", freedAfter <= GENERATION_BOUND_MILLIS)
         assertTrue(engine.cancelled)
+    }
+
+    @Test
+    fun aClientThatLeavesARelayedLlamaServerStreamStopsItsRequestWithinHalfASecond() = runBlocking {
+        val reply = FakeServedReply.events("data: {\"first\":1}\n\n")
+        val serving = FakeServingGateway(answer = { reply })
+        val relayStore = ModelStore(root, Clock { 0 }, loadedModelId = { null })
+        val chat = ChatService(ModelResolver(relayStore, serving, autoLoadOnRequest = false), serving)
+        val routes = OpenAiRoutes(chat, ModelListing(relayStore) { serving.state.value }, relay = LlamaServerRelay(serving))
+        val relayServer = LocalServer(KtorTransport(), logger = {}) { routes.install(this) }
+        val port = relayServer.start(ServerOptions(token = TOKEN)).port
+        try {
+            val stoppedAfter = Socket(LOOPBACK_HOST, port).use { client ->
+                client.sendStreamingChat(port)
+                client.getInputStream().readUntil("\"first\"")
+                client.close()
+                val leftAt = System.nanoTime()
+                within("the relayed request stopping") { reply.cancelled.await() }
+                within("the relayed reply freed") { reply.closed.await() }
+                elapsedMillisSince(leftAt)
+            }
+
+            assertTrue("the request stopped ${stoppedAfter}ms after the client left", stoppedAfter <= PREFILL_BOUND_MILLIS)
+        } finally {
+            relayServer.stop()
+        }
     }
 
     private suspend fun load(vararg script: Step) {

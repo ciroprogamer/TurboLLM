@@ -37,16 +37,45 @@ internal class ChatService(
     private val clock: Clock = monotonicClock,
     private val epochSeconds: () -> Long = { System.currentTimeMillis() / 1_000 },
 ) {
+    private val served = ServedChat(engines)
+
     fun stream(request: ChatCompletionRequest): Flow<ChatCompletionChunk> = flow {
+        if (servesItself(request)) return@flow emitAll(served.stream(request))
         val includeUsage = request.streamOptions?.includeUsage == true
-        val assembler = ChunkAssembler(chatCompletionId(), epochSeconds(), request.model, includeUsage)
+        val returnProgress = request.returnProgress == true
+        val assembler = ChunkAssembler(chatCompletionId(), epochSeconds(), request.model, includeUsage, returnProgress)
         reply(request).collect { part -> assembler.chunksFor(part).forEach { emit(it) } }
     }
 
     suspend fun complete(request: ChatCompletionRequest): ChatCompletion {
+        if (servesItself(request)) return served.complete(request)
         val collected = CollectedReply()
         reply(request).collect(collected::add)
         return collected.toCompletion(chatCompletionId(), epochSeconds(), request.model)
+    }
+
+    /** [ModelResolver.autoLoadOnRequest]: a request naming an installed model that is not loaded loads it first. */
+    val loadsOnRequest: Boolean get() = resolver.autoLoadOnRequest
+
+    /** The loaded model [model] names, loading it when [loadsOnRequest]; else ModelNotLoaded or ModelNotFound. */
+    suspend fun load(model: String) = resolver.resolve(model)
+
+    suspend fun isLoaded(model: String): Boolean = resolver.loadedModelNamed(model) != null
+
+    /**
+     * True when the model the request names answers llama-server's API, so llama-server takes the request as it is.
+     * A request the engine path would refuse may first load its model ([loadsOnRequest]): llama-server takes what that
+     * path refuses (tools, images, llama-server's own fields).
+     */
+    private suspend fun servesItself(request: ChatCompletionRequest): Boolean {
+        resolver.loadedModelNamed(request.model)?.let { return it.llamaServer }
+        if (!resolver.autoLoadOnRequest) return false
+        try {
+            request.validated()
+            return false
+        } catch (_: TurboLLMException.InvalidRequest) {
+            return resolver.resolve(request.model).llamaServer
+        }
     }
 
     private fun reply(request: ChatCompletionRequest): Flow<ReplyPart> = flow {
@@ -59,6 +88,9 @@ internal class ChatService(
 /** One reply as the chat layer sees it: content already cut at a stop, and one [End] with its usage. */
 internal sealed interface ReplyPart {
     data object Started : ReplyPart
+
+    /** How far the prefill has come, from an engine that can tell ([CoreEngineEvent.PrefillProgress]). */
+    data class PrefillProgress(val processed: Int, val cached: Int, val total: Int, val elapsedMs: Double) : ReplyPart
     data class Content(val text: String) : ReplyPart
     data class Reasoning(val text: String) : ReplyPart
     data class End(val reason: FinishReason, val usage: Usage, val timings: Timings?) : ReplyPart
@@ -78,6 +110,7 @@ private fun Flow<GenerationEvent>.toReplyParts(stops: List<String>, clock: Clock
 
 private class StoppableReply(private val matcher: StopMatcher, private val clock: Clock) {
     private var prefilled = CoreEngineEvent.Prefilled(promptTokens = 0, promptMs = 0.0)
+    private var drafted: CoreEngineEvent.Drafted? = null
     private var generatedPieces = 0
     private var firstPieceAt = 0L
 
@@ -90,6 +123,10 @@ private class StoppableReply(private val matcher: StopMatcher, private val clock
     }
 
     private suspend fun continueAfter(event: CoreEngineEvent, out: FlowCollector<ReplyPart>): Boolean = when (event) {
+        is CoreEngineEvent.PrefillProgress -> {
+            out.emit(ReplyPart.PrefillProgress(event.processed, event.cached, event.total, event.elapsedMs))
+            true
+        }
         is CoreEngineEvent.Prefilled -> {
             prefilled = event
             true
@@ -103,9 +140,13 @@ private class StoppableReply(private val matcher: StopMatcher, private val clock
             countPiece()
             continueAfterContent(event.text, out)
         }
+        is CoreEngineEvent.Drafted -> {
+            drafted = event
+            true
+        }
         is CoreEngineEvent.Done -> {
             out.emitContent(matcher.flush())
-            out.emit(event.toEnd())
+            out.emit(event.toEnd(drafted))
             true
         }
     }
@@ -132,13 +173,7 @@ private class StoppableReply(private val matcher: StopMatcher, private val clock
         return ReplyPart.End(
             reason = FinishReason.STOP,
             usage = Usage(promptTokens, generatedPieces, promptTokens + generatedPieces),
-            timings = Timings(
-                promptTokens,
-                prefilled.promptMs,
-                generatedPieces,
-                genMs,
-                tokensPerSecond(generatedPieces, genMs),
-            ),
+            timings = timingsOf(promptTokens, prefilled.promptMs, generatedPieces, genMs),
         )
     }
 
@@ -147,14 +182,24 @@ private class StoppableReply(private val matcher: StopMatcher, private val clock
     }
 }
 
-private fun CoreEngineEvent.Done.toEnd() = ReplyPart.End(
+private fun CoreEngineEvent.Done.toEnd(drafted: CoreEngineEvent.Drafted?) = ReplyPart.End(
     reason = reason.toPublic(),
     usage = Usage(promptTokens, completionTokens, promptTokens + completionTokens),
-    timings = Timings(promptTokens, promptMs, completionTokens, genMs, tokensPerSecond(completionTokens, genMs)),
+    timings = timingsOf(promptTokens, promptMs, completionTokens, genMs)
+        .copy(draftN = drafted?.proposed, draftNAccepted = drafted?.accepted),
 )
 
-private fun tokensPerSecond(tokens: Int, genMs: Double): Double =
-    if (genMs > 0) tokens * MILLIS_PER_SECOND / genMs else 0.0
+private fun timingsOf(promptTokens: Int, promptMs: Double, generated: Int, genMs: Double) = Timings(
+    promptN = promptTokens,
+    promptMs = promptMs,
+    promptPerSecond = tokensPerSecond(promptTokens, promptMs),
+    predictedN = generated,
+    predictedMs = genMs,
+    predictedPerSecond = tokensPerSecond(generated, genMs),
+)
+
+private fun tokensPerSecond(tokens: Int, ms: Double): Double =
+    if (ms > 0) tokens * MILLIS_PER_SECOND / ms else 0.0
 
 private fun Throwable.asEngineFailure(): Throwable = when (this) {
     is CancellationException, is TurboLLMException -> this
@@ -168,7 +213,7 @@ private class CollectedReply {
 
     fun add(part: ReplyPart) {
         when (part) {
-            ReplyPart.Started -> Unit
+            ReplyPart.Started, is ReplyPart.PrefillProgress -> Unit
             is ReplyPart.Content -> content.append(part.text)
             is ReplyPart.Reasoning -> reasoning.append(part.text)
             is ReplyPart.End -> end = part

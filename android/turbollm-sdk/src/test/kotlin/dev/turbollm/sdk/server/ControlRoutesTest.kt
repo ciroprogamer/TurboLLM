@@ -5,6 +5,12 @@ import dev.turbollm.core.CoreEngineEvent
 import dev.turbollm.core.CoreFailure
 import dev.turbollm.core.CoreFailureCode
 import dev.turbollm.core.CoreFinishReason
+import dev.turbollm.core.CoreFlashAttention
+import dev.turbollm.core.CoreKvAllocation
+import dev.turbollm.core.CoreKvCacheType
+import dev.turbollm.core.CoreLlamaGpuApi
+import dev.turbollm.core.CoreLlamaMode
+import dev.turbollm.core.CoreLlamaSettings
 import dev.turbollm.sdk.bridge.EngineBridge
 import dev.turbollm.sdk.bridge.configFor
 import dev.turbollm.sdk.bridge.create
@@ -99,7 +105,7 @@ class ControlRoutesTest {
         loadGate.complete(Unit)
         awaitState("ready")
         val expected = """{"state":"ready","model":{"id":"$MODEL_ID","path":${quoted(file.path)},"format":"gguf",""" +
-            """"engine":"llama.cpp","engineId":"llama.cpp-cpu","contextSize":4096,"backend":"cpu","notes":[]},""" +
+            """"engine":"llama.cpp","engineId":"llama.cpp-cpu","contextSize":4096,"backend":"cpu","notes":[],"llamaServer":false},""" +
             """"busy":false,"queued":0}"""
         assertEquals(json(expected), json(status().bodyAsText()))
     }
@@ -232,6 +238,122 @@ class ControlRoutesTest {
         assertEquals(2048, spec.contextSize)
         assertEquals(3, spec.threads)
         assertEquals(CoreBackend.GPU, spec.backend)
+    }
+
+    @Test
+    fun theLlamaSettingsReachTheEngine() = controlTest {
+        gguf("$MODEL_ID.gguf")
+        val llama = """{"mode":"gpu","gpuApi":"opencl","gpuLayers":12,"kvAllocation":"grow","kvTypeK":"q8_0",""" +
+            """"kvTypeV":"q4_0","flashAttention":"on","batchSize":1024,"repack":false}"""
+
+        authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":$llama}""")
+
+        awaitState("ready")
+        val expected = CoreLlamaSettings(
+            mode = CoreLlamaMode.GPU, gpuApi = CoreLlamaGpuApi.OPEN_CL, gpuLayers = 12,
+            kvAllocation = CoreKvAllocation.GROW, kvTypeK = CoreKvCacheType.Q8_0, kvTypeV = CoreKvCacheType.Q4_0,
+            flashAttention = CoreFlashAttention.ON, batchSize = 1024, repack = false,
+        )
+        assertEquals(expected, engine.loads.single().llama)
+    }
+
+    @Test
+    fun aLoadWithoutLlamaSettingsGivesTheEngineTheirDefaults() = controlTest {
+        gguf("$MODEL_ID.gguf")
+
+        authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"mode":"hybrid"}}""")
+
+        awaitState("ready")
+        val expected = CoreLlamaSettings(
+            mode = CoreLlamaMode.HYBRID, gpuApi = CoreLlamaGpuApi.AUTO, gpuLayers = null,
+            kvAllocation = CoreKvAllocation.DEFAULT, kvTypeK = CoreKvCacheType.F16, kvTypeV = CoreKvCacheType.F16,
+            flashAttention = CoreFlashAttention.AUTO, batchSize = null, repack = true,
+        )
+        assertEquals(expected, engine.loads.single().llama)
+    }
+
+    @Test
+    fun aDraftModelReachesTheEngineByItsRealPath() = controlTest {
+        gguf("$MODEL_ID.gguf")
+        val draft = gguf("org/draft/draft.gguf")
+
+        authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"draftModel":${quoted(draft.path)},"draftMax":3}}""")
+
+        awaitState("ready")
+        val llama = checkNotNull(engine.loads.single().llama)
+        assertEquals(draft.canonicalPath, llama.draftModel)
+        assertEquals(3, llama.draftMax)
+    }
+
+    @Test
+    fun aDraftThatIsNotALoadableGgufIsAnInvalidRequest() = controlTest {
+        gguf("$MODEL_ID.gguf")
+        val litert = write(root, "org/other/model.litertlm", "LITERTLM", 64)
+
+        val missing = authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"draftModel":${quoted(root.path + "/nope.gguf")}}}""")
+        val notGguf = authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"draftModel":${quoted(litert.path)}}}""")
+        val zeroMax = authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"draftMax":0}}""")
+
+        assertTrue(assertRefused(missing, HttpStatusCode.BadRequest, "invalid_request", param = "llama.draftModel").startsWith("The draft model"))
+        assertRefused(notGguf, HttpStatusCode.BadRequest, "invalid_request", param = "llama.draftModel")
+        assertRefused(zeroMax, HttpStatusCode.BadRequest, "invalid_request", param = "llama.draftMax")
+        assertNoLoadWasAttempted()
+    }
+
+    @Test
+    fun aDraftNeedsLoadingByPath() = controlTest(allowLoadByPath = false) {
+        gguf("$MODEL_ID.gguf")
+        val draft = gguf("org/draft/draft.gguf")
+
+        val response = authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"draftModel":${quoted(draft.path)}}}""")
+
+        assertRefused(response, HttpStatusCode.Forbidden, "load_by_path_disabled")
+        assertNoLoadWasAttempted()
+    }
+
+    @Test
+    fun llamaServerOptionsReachTheEngineAsSent() = controlTest {
+        gguf("$MODEL_ID.gguf")
+        val projector = gguf("org/repo/mmproj-model-F16.gguf")
+
+        authorizedPost(
+            LOAD_PATH,
+            """{"model":"$MODEL_ID","llama":{"args":["--jinja","-np","2","--mmproj",${quoted(projector.path)}]}}""",
+        )
+
+        awaitState("ready")
+        assertEquals(listOf("--jinja", "-np", "2", "--mmproj", projector.path), engine.loads.single().llama?.args)
+    }
+
+    @Test
+    fun aLlamaServerOptionNamingAFileOutsideTheRootNeedsLoadingByPath() = controlTest(allowLoadByPath = false) {
+        gguf("$MODEL_ID.gguf")
+        val inside = gguf("org/repo/mmproj-model-F16.gguf")
+        val outside = write(outsideRoot, "mmproj.gguf", "GGUF", ONE_MIB)
+
+        val refused = authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"args":["--mmproj",${quoted(outside.path)}]}}""")
+        val refusedAfterEquals =
+            authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"args":[${quoted("--lora=" + outside.path)}]}}""")
+
+        assertTrue(assertRefused(refused, HttpStatusCode.Forbidden, "load_by_path_disabled").contains(outside.path))
+        assertRefused(refusedAfterEquals, HttpStatusCode.Forbidden, "load_by_path_disabled")
+        assertNoLoadWasAttempted()
+
+        authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"args":["-c","2048","--mmproj",${quoted(inside.path)}]}}""")
+        awaitState("ready")
+        assertEquals(listOf("-c", "2048", "--mmproj", inside.path), engine.loads.single().llama?.args)
+    }
+
+    @Test
+    fun aNonPositiveBatchOrNegativeGpuLayerCountIsAnInvalidRequest() = controlTest {
+        gguf("$MODEL_ID.gguf")
+
+        val zeroBatch = authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"batchSize":0}}""")
+        val negativeLayers = authorizedPost(LOAD_PATH, """{"model":"$MODEL_ID","llama":{"gpuLayers":-1}}""")
+
+        assertRefused(zeroBatch, HttpStatusCode.BadRequest, "invalid_request", param = "llama.batchSize")
+        assertRefused(negativeLayers, HttpStatusCode.BadRequest, "invalid_request", param = "llama.gpuLayers")
+        assertTrue("engine loads ${engine.loads}", engine.loads.isEmpty())
     }
 
     @Test

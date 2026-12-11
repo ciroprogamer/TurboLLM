@@ -1,5 +1,6 @@
 package dev.turbollm.sdk.server
 
+import dev.turbollm.sdk.EngineAvailability
 import dev.turbollm.sdk.api.TurboLLMException
 import dev.turbollm.sdk.bridge.EngineGateway
 import dev.turbollm.sdk.internal.sdkJson
@@ -51,8 +52,13 @@ internal class ControlRoutes(
         respondJson(EngineStatus.serializer(), engineStatus(status.state, status.busy, status.queued))
     }
 
-    private suspend fun ApplicationCall.respondEngines() =
-        respondJson(EngineListReply.serializer(), engineListReply(engines.engines()))
+    private suspend fun ApplicationCall.respondEngines() {
+        val listed = engines.engines()
+        val usages = listed.filter { it.availability == EngineAvailability.Available }
+            .mapNotNull { engine -> engines.serverUsage(engine.id)?.let { engine.id to it } }
+            .toMap()
+        respondJson(EngineListReply.serializer(), engineListReply(listed, usages))
+    }
 
     private suspend fun ApplicationCall.unload() {
         engines.unload()

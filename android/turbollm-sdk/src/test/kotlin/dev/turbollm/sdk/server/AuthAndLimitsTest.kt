@@ -163,33 +163,33 @@ class AuthAndLimitsTest {
     }
 
     @Test
-    fun aNineMebibyteBodyIsTooLarge() = serverTest {
-        val response = post("/probe") { authorized(); jsonBody("x".repeat(9 * MIB)) }
+    fun aThirtyThreeMebibyteBodyIsTooLarge() = serverTest {
+        val response = post("/probe") { authorized(); jsonBody("x".repeat(33 * MIB)) }
 
         assertEquals(HttpStatusCode.PayloadTooLarge, response.status)
         assertEquals(golden("request_too_large"), response.bodyAsText())
     }
 
     @Test
-    fun aDeclaredNineMebibyteBodyIsRefusedEvenWhenTheRouteNeverReadsIt() = serverTest {
-        val response = post("/probe/ignore-body") { authorized(); jsonBody("x".repeat(9 * MIB)) }
+    fun aDeclaredThirtyThreeMebibyteBodyIsRefusedEvenWhenTheRouteNeverReadsIt() = serverTest {
+        val response = post("/probe/ignore-body") { authorized(); jsonBody("x".repeat(33 * MIB)) }
 
         assertEquals(HttpStatusCode.PayloadTooLarge, response.status)
     }
 
     @Test
-    fun aNineMebibyteChunkedBodyWithNoLengthIsTooLarge() = serverTest {
-        val response = post("/probe") { authorized(); setBody(ChunkedJson(9 * MIB)) }
+    fun aThirtyThreeMebibyteChunkedBodyWithNoLengthIsTooLarge() = serverTest {
+        val response = post("/probe") { authorized(); setBody(ChunkedJson(33 * MIB)) }
 
         assertEquals(HttpStatusCode.PayloadTooLarge, response.status)
     }
 
     @Test
-    fun aBodyOfExactlyEightMebibytesIsAccepted() = serverTest {
-        val response = post("/probe") { authorized(); setBody(ChunkedJson(8 * MIB)) }
+    fun aBodyOfExactlyThirtyTwoMebibytesIsAccepted() = serverTest {
+        val response = post("/probe") { authorized(); setBody(ChunkedJson(32 * MIB)) }
 
         assertEquals(HttpStatusCode.OK, response.status)
-        assertEquals((8 * MIB).toString(), response.bodyAsText())
+        assertEquals((32 * MIB).toString(), response.bodyAsText())
     }
 
     @Test

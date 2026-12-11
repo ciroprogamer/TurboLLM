@@ -23,10 +23,22 @@ enum class ChatRole {
     @SerialName("system") SYSTEM,
     @SerialName("user") USER,
     @SerialName("assistant") ASSISTANT,
+
+    /** A tool's result; only a model that serves llama-server's API takes it. */
+    @SerialName("tool") TOOL,
 }
 
+/**
+ * One message. [toolCalls] (an assistant's calls, as a reply gave them) and [toolCallId] (the call a [ChatRole.TOOL]
+ * message answers) are for a model that serves llama-server's API.
+ */
 @Serializable
-data class ChatMessage(val role: ChatRole, val content: MessageContent)
+data class ChatMessage(
+    val role: ChatRole,
+    val content: MessageContent,
+    @SerialName("tool_calls") val toolCalls: JsonElement? = null,
+    @SerialName("tool_call_id") val toolCallId: String? = null,
+)
 
 /** OpenAI message content: a plain string, or an array of typed parts. */
 @Serializable(with = MessageContentSerializer::class)
@@ -35,11 +47,18 @@ sealed interface MessageContent {
     data class Parts(val parts: List<ContentPart>) : MessageContent
 }
 
-/** Only [Text] is accepted in M1; any other part type is kept as [Unsupported] so it can be refused by name. */
+/**
+ * A text part, or any other part ([Unsupported]: `image_url`, `input_audio`, ...) kept whole in [Unsupported.json].
+ * Only a model that serves llama-server's API takes the others (a GGUF with its projector); every other engine refuses
+ * them by type.
+ */
 @Serializable(with = ContentPartSerializer::class)
 sealed interface ContentPart {
     data class Text(val text: String) : ContentPart
-    data class Unsupported(val type: String) : ContentPart
+    data class Unsupported(
+        val type: String,
+        val json: JsonObject = JsonObject(mapOf("type" to JsonPrimitive(type))),
+    ) : ContentPart
 }
 
 @Serializable
@@ -57,7 +76,10 @@ data class Usage(
     @SerialName("total_tokens") val totalTokens: Int,
 )
 
-/** llama-server's field names, so the TurboLLM daemon's speed readout needs no translation. */
+/**
+ * llama-server's field names, so the TurboLLM daemon's speed readout needs no translation: it reads the prefill speed
+ * from [promptPerSecond] alone, as llama-server sends it, and shows none without it.
+ */
 @Serializable
 data class Timings(
     @SerialName("prompt_n") val promptN: Int,
@@ -65,6 +87,10 @@ data class Timings(
     @SerialName("predicted_n") val predictedN: Int,
     @SerialName("predicted_ms") val predictedMs: Double,
     @SerialName("predicted_per_second") val predictedPerSecond: Double,
+    /** Speculative decoding: the tokens the draft proposed, and how many of them the model kept. */
+    @SerialName("draft_n") val draftN: Int? = null,
+    @SerialName("draft_n_accepted") val draftNAccepted: Int? = null,
+    @SerialName("prompt_per_second") val promptPerSecond: Double? = null,
 )
 
 internal object MessageContentSerializer : KSerializer<MessageContent> {
@@ -100,13 +126,13 @@ internal object ContentPartSerializer : KSerializer<ContentPart> {
         val part = (decoder as JsonDecoder).decodeJsonElement() as? JsonObject
             ?: throw SerializationException("a content part must be an object")
         val type = part.stringField("type")
-        return if (type == TEXT_TYPE) ContentPart.Text(part.stringField("text")) else ContentPart.Unsupported(type)
+        return if (type == TEXT_TYPE) ContentPart.Text(part.stringField("text")) else ContentPart.Unsupported(type, part)
     }
 
     override fun serialize(encoder: Encoder, value: ContentPart) {
         val part = when (value) {
             is ContentPart.Text -> buildJsonObject { put("type", TEXT_TYPE); put("text", value.text) }
-            is ContentPart.Unsupported -> buildJsonObject { put("type", value.type) }
+            is ContentPart.Unsupported -> value.json
         }
         (encoder as JsonEncoder).encodeJsonElement(part)
     }

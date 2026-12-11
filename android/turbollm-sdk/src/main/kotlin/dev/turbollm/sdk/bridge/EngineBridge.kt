@@ -13,9 +13,11 @@ import dev.turbollm.sdk.LoadedModel
 import dev.turbollm.sdk.ModelFormat
 import dev.turbollm.sdk.api.ChatMessage
 import dev.turbollm.sdk.api.TurboLLMException
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * The SDK's one seam to the Rust manager (ADR-481). It owns no lifecycle rule: loads, unloads, the generation gate
@@ -32,6 +35,7 @@ import kotlinx.coroutines.launch
 internal class EngineBridge(val core: CoreEngines, scope: CoroutineScope) : EngineGateway {
     private val published: MutableStateFlow<EngineState>
     private val snapshotLock = Any()
+    private val usages = ConcurrentHashMap<EngineId, String>()
 
     @Volatile
     private var revision: Long
@@ -110,7 +114,18 @@ internal class EngineBridge(val core: CoreEngines, scope: CoroutineScope) : Engi
         }
     }
 
+    override suspend fun serve(call: ServeCall): ServedReply =
+        CoreServedReply(mappingCoreFailures { core.serve(call.toCore()) })
+
+    override suspend fun openSocket(call: ServeCall): ServedSocket =
+        CoreSocket(withContext(Dispatchers.IO) { mappingCoreFailures { core.openSocket(call.toCore()) } })
+
     override fun engines(): List<EngineInfo> = core.list().map { it.toPublic() }
+
+    /** The first call may open the engine's native library, so it runs on the IO dispatcher; the text is kept. */
+    override suspend fun serverUsage(engine: EngineId): String? = usages[engine]
+        ?: withContext(Dispatchers.IO) { runCatching { core.serverUsage(engine.value) }.getOrNull() }
+            ?.also { usages[engine] = it }
 
     override fun resolve(format: ModelFormat, requested: EngineId?): EngineId =
         EngineId(mappingCoreFailures { core.resolve(format.toCore(), requested?.value) })
@@ -131,9 +146,14 @@ internal class EngineBridge(val core: CoreEngines, scope: CoroutineScope) : Engi
             showLatestSnapshot()
         }
 
+    /** Ends at Closed, or when the core object is already destroyed: then there is nothing left to follow. */
     private suspend fun followSnapshots() {
         do {
-            val next = core.nextSnapshot(revision)
+            val next = try {
+                core.nextSnapshot(revision)
+            } catch (_: IllegalStateException) {
+                return
+            }
             show(next)
         } while (next.state !is CoreEngineState.Closed)
     }

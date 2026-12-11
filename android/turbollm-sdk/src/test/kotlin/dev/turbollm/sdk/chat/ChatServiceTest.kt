@@ -18,6 +18,7 @@ import dev.turbollm.sdk.api.ChatMessage
 import dev.turbollm.sdk.api.ChatRole
 import dev.turbollm.sdk.api.ChunkDelta
 import dev.turbollm.sdk.api.MessageContent
+import dev.turbollm.sdk.api.PromptProgress
 import dev.turbollm.sdk.api.StreamOptions
 import dev.turbollm.sdk.api.Timings
 import dev.turbollm.sdk.api.TurboLLMException
@@ -95,6 +96,19 @@ class ChatServiceTest {
     }
 
     @Test
+    fun aReplyFromADraftCarriesWhatTheDraftProposedAndTheModelKeptInItsTimings() = runTest {
+        val service = loadedService(
+            Step.Emit(CoreEngineEvent.Text("Paris")),
+            Step.Emit(CoreEngineEvent.Drafted(proposed = 40, accepted = 31)),
+            Step.Emit(CoreEngineEvent.Done(CoreFinishReason.STOP, 7, 3, 10.0, 30.0)),
+        )
+
+        val finish = service.stream(request()).toList().last { it.choices.firstOrNull()?.finishReason != null }
+
+        assertEquals(Timings(7, 10.0, 3, 30.0, 100.0, draftN = 40, draftNAccepted = 31, promptPerSecond = 700.0), finish.timings)
+    }
+
+    @Test
     fun aStreamSendsTheRoleThenTheTextThenTheFinishWithTimingsThenTheUsage() = runTest {
         val service = loadedService(
             Step.Emit(CoreEngineEvent.Reasoning("think")),
@@ -117,7 +131,7 @@ class ChatServiceTest {
         )
         val finish = chunks[chunks.size - 2]
         assertEquals(FinishReason.STOP, finish.choices.single().finishReason)
-        assertEquals(Timings(7, 10.0, 3, 30.0, 100.0), finish.timings)
+        assertEquals(Timings(7, 10.0, 3, 30.0, 100.0, promptPerSecond = 700.0), finish.timings)
         val usageChunk = chunks.last()
         assertEquals(emptyList<Any>(), usageChunk.choices)
         assertEquals(Usage(7, 3, 10), usageChunk.usage)
@@ -176,7 +190,14 @@ class ChatServiceTest {
 
         val finish = chunks[chunks.size - 2]
         assertEquals(FinishReason.STOP, finish.choices.single().finishReason)
-        val expected = Timings(promptN = 12, promptMs = 30.0, predictedN = 2, predictedMs = 100.0, predictedPerSecond = 20.0)
+        val expected = Timings(
+            promptN = 12,
+            promptMs = 30.0,
+            promptPerSecond = 400.0,
+            predictedN = 2,
+            predictedMs = 100.0,
+            predictedPerSecond = 20.0,
+        )
         assertEquals(expected, finish.timings)
         assertEquals(Usage(promptTokens = 12, completionTokens = 2, totalTokens = 14), chunks.last().usage)
     }
@@ -195,6 +216,54 @@ class ChatServiceTest {
             listOf(ChunkDelta(role = ChatRole.ASSISTANT), ChunkDelta(content = "hi"), ChunkDelta()),
             chunks.map { it.choices.single().delta },
         )
+    }
+
+    @Test
+    fun aStreamAskingForProgressReportsThePrefillAsLlamaServerDoes() = runTest(timeout = 10.seconds) {
+        val service = loadedService(
+            Step.Emit(CoreEngineEvent.PrefillProgress(processed = 40, cached = 40, total = 1064, elapsedMs = 0.5)),
+            Step.Emit(CoreEngineEvent.PrefillProgress(processed = 552, cached = 40, total = 1064, elapsedMs = 2000.9)),
+            Step.Emit(CoreEngineEvent.Prefilled(promptTokens = 1064, promptMs = 4000.0)),
+            Step.Emit(CoreEngineEvent.Text("hi")),
+            done(FinishReason.STOP),
+        )
+
+        val chunks = service.stream(request(returnProgress = true)).toList()
+
+        assertEquals(
+            listOf(
+                null,
+                PromptProgress(total = 1064, cache = 40, processed = 40, timeMs = 0, tps = 0.0),
+                PromptProgress(total = 1064, cache = 40, processed = 552, timeMs = 2000, tps = 512_000.0 / 2000.9),
+                null,
+                null,
+            ),
+            chunks.map { it.promptProgress },
+        )
+        assertEquals(
+            listOf(ChunkDelta(role = ChatRole.ASSISTANT), ChunkDelta(), ChunkDelta(), ChunkDelta(content = "hi")),
+            chunks.dropLast(1).map { it.choices.single().delta },
+        )
+    }
+
+    @Test
+    fun withoutReturnProgressThePrefillsProgressAddsNothingToTheStreamOrTheReply() = runTest(timeout = 10.seconds) {
+        val service = loadedService(
+            Step.Emit(CoreEngineEvent.PrefillProgress(processed = 0, cached = 0, total = 12, elapsedMs = 0.0)),
+            Step.Emit(CoreEngineEvent.PrefillProgress(processed = 12, cached = 0, total = 12, elapsedMs = 30.0)),
+            Step.Emit(CoreEngineEvent.Text("hi")),
+            done(FinishReason.STOP),
+        )
+
+        val chunks = service.stream(request()).toList()
+        val reply = service.complete(request(returnProgress = true))
+
+        assertEquals(
+            listOf(ChunkDelta(role = ChatRole.ASSISTANT), ChunkDelta(content = "hi"), ChunkDelta()),
+            chunks.map { it.choices.single().delta },
+        )
+        assertTrue(chunks.none { it.promptProgress != null })
+        assertEquals("hi", reply.choices.single().message.content)
     }
 
     @Test
@@ -246,7 +315,7 @@ class ChatServiceTest {
         assertEquals(ChatCompletionMessage(content = "Hello, world", reasoningContent = "Let me think."), reply.choices.single().message)
         assertEquals(FinishReason.STOP, reply.choices.single().finishReason)
         assertEquals(Usage(12, 4, 16), reply.usage)
-        assertEquals(Timings(12, 20.0, 4, 40.0, 100.0), reply.timings)
+        assertEquals(Timings(12, 20.0, 4, 40.0, 100.0, promptPerSecond = 600.0), reply.timings)
     }
 
     @Test
@@ -495,11 +564,13 @@ class ChatServiceTest {
         model: String = MODEL_ID,
         stop: List<String>? = null,
         includeUsage: Boolean = false,
+        returnProgress: Boolean? = null,
     ) = ChatCompletionRequest(
         model = model,
         messages = listOf(ChatMessage(ChatRole.USER, MessageContent.Text("hi"))),
         stop = stop,
         streamOptions = if (includeUsage) StreamOptions(includeUsage = true) else null,
+        returnProgress = returnProgress,
     )
 
     private fun failure(code: CoreFailureCode, detail: String) = CoreFailure(code, detail, null, null, null, null)

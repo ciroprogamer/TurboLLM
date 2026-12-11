@@ -47,7 +47,8 @@ class JsonShapesTest {
 
         val parts = decodeRequest(wire).messages.single().content as MessageContent.Parts
 
-        assertEquals(listOf(ContentPart.Unsupported("image_url")), parts.parts)
+        val part = parse("""{"type":"image_url","image_url":{"url":"data:x"}}""") as JsonObject
+        assertEquals(listOf(ContentPart.Unsupported("image_url", part)), parts.parts)
     }
 
     @Test
@@ -121,6 +122,32 @@ class JsonShapesTest {
         assertEquals(buildJsonObject { put("enable_thinking", false) }, request.chatTemplateKwargs)
         assertEquals(512, request.thinkingBudgetTokens)
         assertEquals(parse(wire), parse(encodeRequest(request)))
+    }
+
+    @Test
+    fun returnProgressDecodesFromLlamaServersNameAndStaysAbsentWhenUnasked() {
+        val asked = decodeRequest("""{"model":"m","messages":[],"stream":true,"return_progress":true}""")
+        val unasked = decodeRequest("""{"model":"m","messages":[],"stream":true}""")
+
+        assertEquals(true, asked.returnProgress)
+        assertNull(unasked.returnProgress)
+        assertEquals(parse("""{"model":"m","messages":[],"stream":true}"""), parse(encodeRequest(unasked)))
+    }
+
+    @Test
+    fun aProgressChunkCarriesLlamaServersPromptProgress() {
+        val chunk = ChatCompletionChunk(
+            id = "c",
+            created = 1,
+            model = "m",
+            choices = listOf(ChunkChoice(index = 0, delta = ChunkDelta())),
+            promptProgress = PromptProgress(total = 900, cache = 40, processed = 552, timeMs = 2000, tps = 256.0),
+        )
+
+        val expected = """{"id":"c","object":"chat.completion.chunk","created":1,"model":"m",""" +
+            """"choices":[{"index":0,"delta":{}}],""" +
+            """"prompt_progress":{"total":900,"cache":40,"processed":552,"time_ms":2000,"tps":256.0}}"""
+        assertEquals(parse(expected), parse(sdkJson.encodeToString(ChatCompletionChunk.serializer(), chunk)))
     }
 
     @Test
@@ -227,6 +254,7 @@ class JsonShapesTest {
     private fun sampleTimings() = Timings(
         promptN = 3,
         promptMs = 12.5,
+        promptPerSecond = 240.0,
         predictedN = 2,
         predictedMs = 40.0,
         predictedPerSecond = 50.0,
@@ -234,6 +262,6 @@ class JsonShapesTest {
 
     private companion object {
         const val SAMPLE_TIMINGS = """{"prompt_n":3,"prompt_ms":12.5,"predicted_n":2,"predicted_ms":40.0,""" +
-            """"predicted_per_second":50.0}"""
+            """"predicted_per_second":50.0,"prompt_per_second":240.0}"""
     }
 }

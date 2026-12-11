@@ -41,6 +41,7 @@ dependencies {
     implementation(libs.litertlm)
     implementation(libs.ktor.server.core)
     implementation(libs.ktor.server.cio)
+    implementation(libs.ktor.server.websockets)
 
     testImplementation(libs.junit)
     testImplementation("net.java.dev.jna:jna:5.19.1")

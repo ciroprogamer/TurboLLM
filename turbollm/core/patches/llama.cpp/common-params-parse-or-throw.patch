@@ -1,0 +1,40 @@
+--- a/common/arg.h
++++ b/common/arg.h
+@@ -128,6 +128,11 @@
+ //       this is a side-effect that should be avoided
+ bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **) = nullptr);
+ 
++// for a library (TurboLLM's in-app engine): parses like common_params_parse, but a bad argument throws
++// std::invalid_argument with llama.cpp's message instead of printing it, and nothing exits the process
++// (-h and --completion-bash are refused; the caller refuses the options whose handlers exit)
++void common_params_parse_or_throw(int argc, char ** argv, common_params & params, llama_example ex);
++
+ // load all backends and print the list of available (non-CPU) devices to stdout
+ void common_print_available_devices();
+ 
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1310,6 +1310,23 @@
+     return true;
+ }
+ 
++void common_params_parse_or_throw(int argc, char ** argv, common_params & params, llama_example ex) {
++    auto ctx_arg = common_params_parser_init(params, ex, nullptr);
++    const common_params params_org = ctx_arg.params;
++    try {
++        if (!common_params_parse_ex(argc, argv, ctx_arg)) {
++            throw std::invalid_argument("the arguments could not be parsed");
++        }
++        if (ctx_arg.params.usage || ctx_arg.params.completion) {
++            throw std::invalid_argument("-h and --completion-bash only print help, which is not available here");
++        }
++        params.lr.init();
++    } catch (const std::exception & e) {
++        ctx_arg.params = params_org;
++        throw std::invalid_argument(e.what());
++    }
++}
++
+ static std::string list_builtin_chat_templates() {
+     std::vector<const char *> supported_tmpl;
+     int32_t res = llama_chat_builtin_templates(nullptr, 0);

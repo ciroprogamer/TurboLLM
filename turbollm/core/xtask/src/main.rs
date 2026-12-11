@@ -19,7 +19,7 @@ goldens-check  fail if the GGUF fixture folder is incomplete or breaks its rules
 uniffi-kotlin --lib <library> --out <dir>  generate Kotlin bindings from a built turbollm-ffi library\n  \
 check-android-elf <file> [--needs <library>]  fail unless every PT_LOAD is 16 KB aligned (and <library> is DT_NEEDED)\n  \
 check-glibc --max <x.y> <file>  fail if the file needs a GLIBC_ symbol version above <x.y>\n  \
-fetch-llama --out <dir>  put the pinned, sha256-checked llama.cpp source at <dir>/llama.cpp\n  \
+fetch-llama --out <dir>  put the pinned, sha256-checked llama.cpp source at <dir>/llama.cpp, GPU headers at <dir>/gpu\n  \
 build-llama --host [--variant base]  CMake-build turbollm_core_llama_<variant> into target/llama/<host-triple>\n  \
 fetch-litert --abis <arm64-v8a,x86_64> --out <dir>  stage the pinned LiteRT-LM library per Android ABI\n  \
 fetch-litert --host --out <dir>  stage the pinned LiteRT-LM library for this OS\n  \
@@ -216,6 +216,36 @@ fn fetched_llama_tree(out_dir: PathBuf) -> Result<PathBuf, String> {
         out_dir,
         patches_dir: core_dir().join("patches").join("llama.cpp"),
     };
+    for (name, gpu) in llama::parse_gpu_sources(&read(&llama_source_pin())?)? {
+        let gpu_places = llama::SourcePlaces {
+            cache_dir: places.cache_dir.clone(),
+            out_dir: places.out_dir.join("gpu"),
+            patches_dir: places.patches_dir.clone(),
+        };
+        let fetched = llama::fetch_tree(
+            &gpu,
+            &gpu_places,
+            &llama::HttpsFetcher,
+            &llama::GitApplier,
+            &name,
+        )?;
+        match fetched {
+            llama::FetchOutcome::AlreadyExtracted { tree } => {
+                println!(
+                    "fetch-llama: {} already holds {}, nothing to do",
+                    tree.display(),
+                    gpu.commit
+                );
+            }
+            llama::FetchOutcome::Extracted { tree, origin, .. } => {
+                println!(
+                    "fetch-llama: {origin} {}, extracted to {}",
+                    gpu.archive_url(),
+                    tree.display()
+                );
+            }
+        }
+    }
     match llama::fetch_llama(&source, &places, &llama::HttpsFetcher)? {
         llama::FetchOutcome::AlreadyExtracted { tree } => {
             println!(

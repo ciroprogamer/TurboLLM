@@ -132,6 +132,34 @@ pub enum FetchOutcome {
     },
 }
 
+/// The GPU SDK headers (OpenCL, Vulkan, SPIR-V) the Android build compiles the GPU backends against, from the
+/// `gpu` list of `llama-source.json`: each is extracted, unpatched, to `<out>/gpu/<name>`.
+pub fn parse_gpu_sources(json: &str) -> Result<Vec<(String, LlamaSource)>, String> {
+    let pin: Value = serde_json::from_str(json).map_err(|e| format!("llama-source.json: {e}"))?;
+    let Some(list) = pin.get("gpu") else {
+        return Ok(Vec::new());
+    };
+    let entries = list
+        .as_array()
+        .ok_or_else(|| "llama-source.json: \"gpu\" must be a list".to_string())?;
+    entries
+        .iter()
+        .map(|entry| {
+            let name = pinned_field(entry, "name")?;
+            if name.is_empty() || name.contains(['/', '\\', '.']) {
+                return Err(format!("llama-source.json: bad gpu tree name {name:?}"));
+            }
+            let source = LlamaSource {
+                repo: pinned_field(entry, "repo")?,
+                commit: pinned_field(entry, "commit")?,
+                sha256: pinned_field(entry, "sha256")?,
+                patches: Vec::new(),
+            };
+            Ok((name, source))
+        })
+        .collect()
+}
+
 pub fn parse_source(json: &str) -> Result<LlamaSource, String> {
     let pin: Value = serde_json::from_str(json).map_err(|e| format!("llama-source.json: {e}"))?;
     Ok(LlamaSource {
@@ -164,7 +192,18 @@ pub fn fetch_llama_with(
     fetcher: &dyn ArchiveFetcher,
     applier: &dyn PatchApplier,
 ) -> Result<FetchOutcome, String> {
-    let tree = places.out_dir.join(TREE_DIR);
+    fetch_tree(source, places, fetcher, applier, TREE_DIR)
+}
+
+/// Puts a pinned source tree, with its patches, at `<out>/<name>`, as `fetch_llama` does for llama.cpp.
+pub fn fetch_tree(
+    source: &LlamaSource,
+    places: &SourcePlaces,
+    fetcher: &dyn ArchiveFetcher,
+    applier: &dyn PatchApplier,
+    name: &str,
+) -> Result<FetchOutcome, String> {
+    let tree = places.out_dir.join(name);
     let patches = read_patches(source, &places.patches_dir)?;
     let marker = tree_marker(&source.commit, &patches);
     if extracted_marker(&tree).as_deref() == Some(marker.as_str()) {
@@ -321,8 +360,8 @@ fn verify_sha256(source: &LlamaSource, archive: &[u8]) -> Result<(), String> {
     let actual = sha256_hex(archive);
     if actual != source.sha256 {
         return Err(format!(
-            "llama.cpp archive {}: sha256 mismatch, expected {:?} (llama-source.json), actual {actual}",
-            source.commit, source.sha256
+            "{} archive {}: sha256 mismatch, expected {:?} (llama-source.json), actual {actual}",
+            source.repo, source.commit, source.sha256
         ));
     }
     Ok(())
@@ -336,7 +375,10 @@ fn replace_tree(
     patches: &[LoadedPatch],
     applier: &dyn PatchApplier,
 ) -> Result<(), String> {
-    let staging = tree.with_file_name(format!("{TREE_DIR}.partial"));
+    let name = tree
+        .file_name()
+        .map_or(TREE_DIR.into(), OsStr::to_string_lossy);
+    let staging = tree.with_file_name(format!("{name}.partial"));
     remove_if_present(&staging)?;
     let prepared = unpack_below_top_folder(archive, &staging)
         .and_then(|()| apply_patches(&staging, patches, applier));

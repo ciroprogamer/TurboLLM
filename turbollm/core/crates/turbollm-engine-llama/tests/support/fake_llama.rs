@@ -1,8 +1,8 @@
-//! A scripted session library (port of the Kotlin SDK's `testing/FakeLlama.kt`). It records every
-//! call with the thread that made it, polls the abort callback the way llama.cpp's decode does, and
-//! notes when the engine thread that called it exits.
+//! A scripted engine library (C ABI 5): llama-server's engine as the Rust side sees it. It records
+//! every open and request with the thread that made it, answers a few llama-server paths from a
+//! script, polls a request's stop callback the way llama-server's handlers do, and counts the
+//! servers and responses still alive, so a test can tell a leak or a use after free.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -10,439 +10,432 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use turbollm_engine::EngineError;
+use turbollm_engine_llama::LoadedLibrary;
 use turbollm_engine_llama::api::{
-    AbortFn, Delta, END_OF_REPLY, LlamaCalls, LoadRequest, ModelInfo, Sampling, Session, Stats,
-    TL_ABORTED, TL_FAILED, TL_OK, TOKEN_SAMPLED, Token,
+    CHUNK_LAST, CHUNK_MORE, Chunk, Head, LlamaCalls, OpenRequest, Placement, RawRequest, Response,
+    Server, StopFn, TL_MODE_CPU,
 };
-use turbollm_engine_llama::{ENGINE_THREAD_NAME, LoadedLibrary};
 
-const PREFILL_LIMIT: Duration = Duration::from_secs(30);
-const ABORT_POLL: Duration = Duration::from_millis(1);
 pub const FAKE_LIBRARY_FILE: &str = "fake/turbollm_core_llama_base";
-pub const LOAD_ABORTED: &str = "llama_model_load: the progress callback cancelled the load";
+/// The longest a request waits for its stop callback before the fake gives up on the test.
+const STOP_LIMIT: Duration = Duration::from_secs(30);
+const STOP_POLL: Duration = Duration::from_millis(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
-    pub path: String,
-    pub context_size: i32,
-    pub threads: i32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Call {
-    pub name: String,
+    pub model_path: String,
+    pub args: Vec<String>,
+    pub placement: Placement,
+    pub log_path: Option<String>,
     pub thread: String,
 }
 
-/// What the test scripts before a call; each field mirrors a `FakeLlama.kt` knob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    pub method: String,
+    pub path: String,
+    pub query: Option<String>,
+    pub headers: Option<String>,
+    pub body: Vec<u8>,
+    pub files: Vec<(String, String, String, Vec<u8>)>,
+    pub thread: String,
+}
+
+impl Seen {
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("the request body is JSON")
+    }
+}
+
+/// What the test scripts before a call.
 pub struct Script {
     pub library_failure: Option<EngineError>,
     pub open_failure: Option<String>,
-    pub trained_context: i32,
-    pub prompt_tokens: i32,
-    pub prepare_sentinel: Option<i32>,
-    pub prepare_failure: String,
-    pub prefill_waits_for_abort: bool,
-    pub endless_reply: bool,
-    pub context_full: bool,
-    pub token_failure: String,
-    pub sampling_failure: Option<String>,
-    pub parse_failure: Option<String>,
-    pub panic_on_next_token: Option<&'static str>,
     pub load_progress: Vec<f32>,
+    /// The `TL_MODE_*` the server reports it runs in.
+    pub mode: i32,
+    pub notes: String,
+    pub n_ctx: u32,
+    pub n_ctx_train: u32,
+    /// The chat completion's status; another than 200 answers `chat_error` in full.
+    pub chat_status: u16,
+    pub chat_error: Value,
+    /// The chat completion stream's events, each sent as one `data:` line.
+    pub chat_events: Vec<Value>,
+    /// The stream sends its events but its finish, then waits for the request's stop callback
+    /// instead of ending.
+    pub chat_hangs: bool,
+    /// Panics inside the next request call, as a native bug would surface through Rust.
+    pub panic_in_request: Option<&'static str>,
 }
 
 impl Default for Script {
-    fn default() -> Script {
+    fn default() -> Self {
         Script {
             library_failure: None,
             open_failure: None,
-            trained_context: 32_768,
-            prompt_tokens: 12,
-            prepare_sentinel: None,
-            prepare_failure: String::new(),
-            prefill_waits_for_abort: false,
-            endless_reply: false,
-            context_full: false,
-            token_failure: String::new(),
-            sampling_failure: None,
-            parse_failure: None,
-            panic_on_next_token: None,
             load_progress: Vec::new(),
+            mode: TL_MODE_CPU,
+            notes: "No GPU llama.cpp can use was found; running on the CPU.\n".to_owned(),
+            n_ctx: 4096,
+            n_ctx_train: 32768,
+            chat_status: 200,
+            chat_error: Value::Null,
+            chat_events: reply_events(),
+            chat_hangs: false,
+            panic_in_request: None,
         }
     }
 }
 
-/// What the fake saw, in order.
-#[derive(Default)]
-pub struct Seen {
-    pub calls: Vec<Call>,
-    pub opened: Vec<Opened>,
-    pub freed: Vec<usize>,
-    pub requests: Vec<String>,
-    pub samplings: Vec<Sampling>,
-    pub lifecycle: Vec<String>,
-    pub abort_at_prepare: Vec<bool>,
-    pub progress_answers: Vec<bool>,
-    pub partial_parses: usize,
-    pub prefill_started: bool,
-    pub engine_threads_exited: usize,
+/// A reply as llama-server streams it: progress, reasoning, text, then the finish with timings.
+pub fn reply_events() -> Vec<Value> {
+    vec![
+        json!({"choices": [], "prompt_progress": {"total": 12, "cache": 2, "processed": 6, "time_ms": 3.0}}),
+        json!({"choices": [], "prompt_progress": {"total": 12, "cache": 2, "processed": 12, "time_ms": 5.5}}),
+        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": null}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "Thinking."}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "Hel"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": "lo."}}]}),
+        json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "timings": {"cache_n": 2, "prompt_n": 10, "prompt_ms": 5.5, "predicted_n": 3, "predicted_ms": 30.0}
+        }),
+    ]
 }
 
 #[derive(Default)]
-struct Reply {
-    tokens: VecDeque<Vec<u8>>,
-    deltas: VecDeque<Delta>,
-    final_delta: Delta,
-    sampled: i32,
-    error: String,
-    next_handle: usize,
-    abort: Option<NativeAbort>,
+pub struct Record {
+    pub library_opens: u32,
+    pub backend_inits: u32,
+    pub opens: Vec<Opened>,
+    pub requests: Vec<Seen>,
+    pub closes: Vec<String>,
+    pub live_servers: i32,
+    pub live_responses: i32,
+    /// A server closed while one of its responses was alive: a use after free in the real library.
+    pub closed_under_a_response: bool,
 }
 
-/// The abort callback and its data, as llama.cpp keeps them for a session.
-#[derive(Clone, Copy)]
-struct NativeAbort {
-    poll: AbortFn,
-    data: usize,
-}
-
-impl NativeAbort {
-    fn raised(self) -> bool {
-        // SAFETY: the model that passed this data at load is still open while its session is.
-        unsafe { (self.poll)(self.data as *mut c_void) }
-    }
-}
-
-#[derive(Default)]
 pub struct FakeLlama {
     script: Mutex<Script>,
-    seen: Arc<Mutex<Seen>>,
-    reply: Mutex<Reply>,
-}
-
-pub fn delta(content: &str, reasoning: &str) -> Delta {
-    Delta {
-        status: TL_OK,
-        content: content.to_owned(),
-        reasoning: reasoning.to_owned(),
-    }
+    record: Mutex<Record>,
 }
 
 impl FakeLlama {
     pub fn new() -> Arc<FakeLlama> {
-        Arc::new(FakeLlama::default())
+        FakeLlama::scripted(Script::default())
     }
 
-    /// The opener a `LlamaBackend` is built over: it records the library load first.
-    pub fn library(self: &Arc<FakeLlama>) -> Result<LoadedLibrary, EngineError> {
-        self.record("load library");
-        if let Some(failure) = self.script().library_failure.clone() {
-            return Err(failure);
-        }
-        Ok(LoadedLibrary {
-            calls: Arc::clone(self) as Arc<dyn LlamaCalls + Send + Sync>,
-            file: PathBuf::from(FAKE_LIBRARY_FILE),
+    pub fn scripted(script: Script) -> Arc<FakeLlama> {
+        Arc::new(FakeLlama {
+            script: Mutex::new(script),
+            record: Mutex::new(Record::default()),
         })
     }
 
     pub fn script(&self) -> MutexGuard<'_, Script> {
-        lock(&self.script)
+        self.script.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn seen(&self) -> MutexGuard<'_, Seen> {
-        lock(&self.seen)
+    pub fn record(&self) -> MutexGuard<'_, Record> {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Each token comes with the delta the parse after it gives.
-    pub fn reply(&self, token_deltas: &[(&str, Delta)], final_delta: Delta) {
-        for (token, parsed) in token_deltas {
-            self.reply_bytes(token.as_bytes(), Some(parsed.clone()));
-        }
-        self.reply_state().final_delta = final_delta;
-    }
-
-    /// A token, and the delta the parse after it gives when the engine parses there.
-    pub fn reply_bytes(&self, token: &[u8], parsed: Option<Delta>) {
-        let mut reply = self.reply_state();
-        reply.tokens.push_back(token.to_vec());
-        reply.deltas.extend(parsed);
-    }
-
-    pub fn call_names(&self) -> Vec<String> {
-        self.seen()
-            .calls
-            .iter()
-            .map(|call| call.name.clone())
-            .collect()
-    }
-
-    pub fn opened_contexts(&self) -> Vec<i32> {
-        self.seen()
-            .opened
-            .iter()
-            .map(|open| open.context_size)
-            .collect()
-    }
-
-    /// Reads the open session's abort flag through its callback, as llama.cpp would.
-    pub fn native_abort_raised(&self) -> bool {
-        self.reply_state().abort.is_some_and(NativeAbort::raised)
-    }
-
-    fn reply_state(&self) -> MutexGuard<'_, Reply> {
-        lock(&self.reply)
-    }
-
-    fn record(&self, name: &str) {
-        let thread = std::thread::current().name().unwrap_or("").to_owned();
-        if thread == ENGINE_THREAD_NAME {
-            note_engine_thread_exit(&self.seen);
-        }
-        self.seen().calls.push(Call {
-            name: name.to_owned(),
-            thread,
-        });
-    }
-
-    fn note(&self, step: &str) {
-        self.seen().lifecycle.push(step.to_owned());
-    }
-
-    fn fail_with<T>(&self, message: &str, sentinel: T) -> T {
-        self.reply_state().error = message.to_owned();
-        sentinel
-    }
-
-    /// Reports each scripted progress step; false from the callback cancels the load.
-    unsafe fn report_progress(&self, request: &LoadRequest<'_>) -> bool {
-        let steps = self.script().load_progress.clone();
-        let Some(progress) = request.progress else {
-            return true;
-        };
-        for step in steps {
-            // SAFETY: the caller keeps the progress data valid until `load` returns.
-            let carry_on = unsafe { progress(step, request.progress_data) };
-            self.seen().progress_answers.push(carry_on);
-            if !carry_on {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Blocks like a long prefill until llama.cpp's abort callback says stop.
-    fn wait_for_abort(&self) -> i32 {
-        self.seen().prefill_started = true;
-        let deadline = Instant::now() + PREFILL_LIMIT;
-        while Instant::now() < deadline && !self.native_abort_raised() {
-            std::thread::sleep(ABORT_POLL);
-        }
-        if self.native_abort_raised() {
-            self.note("abort seen");
-        }
-        self.note("prefill ended");
-        TL_ABORTED
-    }
-
-    fn endless_token(&self) -> Token {
-        let mut reply = self.reply_state();
-        reply.sampled += 1;
-        reply.deltas.push_back(delta("x", ""));
-        Token {
-            status: TOKEN_SAMPLED,
-            piece: b"x".to_vec(),
-        }
-    }
-}
-
-impl LlamaCalls for FakeLlama {
-    fn backend_init(&self) {
-        self.record("backend_init");
-    }
-
-    unsafe fn load(&self, request: &LoadRequest<'_>) -> Result<Session, String> {
-        self.record("load");
-        self.seen().opened.push(Opened {
-            path: request.path.to_string_lossy().into_owned(),
-            context_size: request.n_ctx,
-            threads: request.n_threads,
-        });
-        // SAFETY: forwarded from the caller's own guarantee.
-        if !unsafe { self.report_progress(request) } {
-            return Err(LOAD_ABORTED.to_owned());
-        }
-        if let Some(failure) = self.script().open_failure.clone() {
+    /// The library as the backend's opener returns it.
+    pub fn library(self: &Arc<Self>) -> Result<LoadedLibrary, EngineError> {
+        self.record().library_opens += 1;
+        if let Some(failure) = self.script().library_failure.clone() {
             return Err(failure);
         }
-        let mut reply = self.reply_state();
-        reply.next_handle += 1;
-        reply.abort = request.abort.map(|poll| NativeAbort {
-            poll,
-            data: request.abort_data as usize,
-        });
-        let handle = NonNull::new(reply.next_handle as *mut c_void).expect("handles start at 1");
-        // SAFETY: the handle is this fake's own session number, never dereferenced.
-        Ok(unsafe { Session::from_raw(handle) })
+        Ok(LoadedLibrary {
+            calls: Arc::new(FakeCalls(Arc::clone(self))),
+            file: PathBuf::from(FAKE_LIBRARY_FILE),
+        })
     }
 
-    fn model_info(&self, _session: &Session) -> ModelInfo {
-        self.record("model_info");
-        let n_ctx = self
-            .seen()
-            .opened
+    pub fn last_open(&self) -> Opened {
+        self.record()
+            .opens
             .last()
-            .map_or(0, |open| open.context_size);
-        ModelInfo {
-            n_ctx,
-            n_ctx_train: self.script().trained_context,
+            .cloned()
+            .expect("a server was opened")
+    }
+
+    /// The requests to `path`, in order.
+    pub fn requests_to(&self, path: &str) -> Vec<Seen> {
+        self.record()
+            .requests
+            .iter()
+            .filter(|seen| seen.path == path)
+            .cloned()
+            .collect()
+    }
+
+    pub fn live(&self) -> (i32, i32) {
+        let record = self.record();
+        (record.live_servers, record.live_responses)
+    }
+}
+
+struct FakeCalls(Arc<FakeLlama>);
+
+/// One response the fake handed out, freed by `response_free`.
+struct FakeResponse {
+    head: Head,
+    body: Vec<u8>,
+    chunks: VecDeque<Vec<u8>>,
+    hangs: bool,
+    stop: Option<(StopFn, usize)>,
+}
+
+impl FakeResponse {
+    fn full(status: u16, body: &Value) -> FakeResponse {
+        FakeResponse {
+            head: Head {
+                status,
+                content_type: "application/json; charset=utf-8".to_owned(),
+                headers: Vec::new(),
+                is_stream: false,
+            },
+            body: body.to_string().into_bytes(),
+            chunks: VecDeque::new(),
+            hangs: false,
+            stop: None,
         }
     }
 
-    fn prepare(&self, _session: &mut Session, request_json: &str) -> i32 {
-        self.record("prepare");
-        let flag_at_start = self.native_abort_raised();
-        {
-            let mut seen = self.seen();
-            seen.requests.push(request_json.to_owned());
-            seen.abort_at_prepare.push(flag_at_start);
+    fn stopped(&self) -> bool {
+        self.stop.is_some_and(|(stop, data)| {
+            // SAFETY: the caller keeps the stop data alive until it frees this response.
+            unsafe { stop(data as *mut c_void) }
+        })
+    }
+
+    /// Polls the stop callback like llama-server's handlers do, until it says stop.
+    fn wait_for_stop(&self) {
+        let deadline = Instant::now() + STOP_LIMIT;
+        while !self.stopped() {
+            assert!(Instant::now() < deadline, "the request was never stopped");
+            std::thread::sleep(STOP_POLL);
         }
-        let (waits, sentinel, failure, prompt_tokens) = {
-            let script = self.script();
-            let failure = script.prepare_failure.clone();
-            (
-                script.prefill_waits_for_abort,
-                script.prepare_sentinel,
-                failure,
-                script.prompt_tokens,
-            )
+    }
+}
+
+fn thread_name() -> String {
+    std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_owned()
+}
+
+fn text(c: Option<&std::ffi::CStr>) -> Option<String> {
+    c.map(|c| c.to_string_lossy().into_owned())
+}
+
+impl LlamaCalls for FakeCalls {
+    fn backend_init(&self) {
+        self.0.record().backend_inits += 1;
+    }
+
+    unsafe fn server_open(&self, request: &OpenRequest<'_>) -> Result<Server, String> {
+        let (progress, failure) = {
+            let script = self.0.script();
+            (script.load_progress.clone(), script.open_failure.clone())
         };
-        if waits {
-            return self.wait_for_abort();
+        self.0.record().opens.push(Opened {
+            model_path: request.model_path.to_string_lossy().into_owned(),
+            args: request
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+            placement: request.placement,
+            log_path: text(request.log_path),
+            thread: thread_name(),
+        });
+        if let Some(report) = request.progress {
+            for value in progress {
+                // SAFETY: the caller passed the data its callback reads.
+                unsafe { report(value, request.progress_data) };
+            }
         }
-        if let Some(sentinel) = sentinel {
-            return self.fail_with(&failure, sentinel);
+        if let Some(failure) = failure {
+            return Err(failure);
         }
-        self.reply_state().sampled = 0;
-        prompt_tokens
+        self.0.record().live_servers += 1;
+        let handle = NonNull::from(Box::leak(Box::new(0u8))).cast::<c_void>();
+        // SAFETY: this fake made the handle and frees it only in `server_close`.
+        Ok(unsafe { Server::from_raw(handle) })
     }
 
-    fn start_sampling(&self, _session: &mut Session, sampling: &Sampling) -> i32 {
-        self.record("start_sampling");
-        self.seen().samplings.push(*sampling);
-        match self.script().sampling_failure.clone() {
-            Some(failure) => self.fail_with(&failure, TL_FAILED),
-            None => TL_OK,
-        }
+    fn server_notes(&self, _server: &Server) -> String {
+        self.0.script().notes.clone()
     }
 
-    fn next_token(&self, _session: &mut Session) -> Token {
-        self.record("next_token");
-        if let Some(message) = self.script().panic_on_next_token {
+    fn server_mode(&self, _server: &Server) -> i32 {
+        self.0.script().mode
+    }
+
+    unsafe fn server_request(
+        &self,
+        _server: &Server,
+        request: &RawRequest<'_>,
+    ) -> Option<Response> {
+        let seen = Seen {
+            method: request.method.to_string_lossy().into_owned(),
+            path: request.path.to_string_lossy().into_owned(),
+            query: text(request.query),
+            headers: text(request.headers),
+            body: request.body.to_vec(),
+            files: request
+                .files
+                .iter()
+                .map(|file| {
+                    (
+                        file.field.to_string_lossy().into_owned(),
+                        file.filename.to_string_lossy().into_owned(),
+                        file.content_type.to_string_lossy().into_owned(),
+                        file.data.to_vec(),
+                    )
+                })
+                .collect(),
+            thread: thread_name(),
+        };
+        self.0.record().requests.push(seen.clone());
+        if let Some(message) = self.0.script().panic_in_request.take() {
             panic!("{message}");
         }
-        if self.script().endless_reply {
-            return self.endless_token();
+        let stop = request
+            .should_stop
+            .map(|stop| (stop, request.stop_data as usize));
+        let mut response = self.answer(&seen);
+        response.stop = stop;
+        if seen.path == "/hang" {
+            // A handler that answers only once the client goes away, as a non-streamed reply does.
+            response.wait_for_stop();
         }
-        let token = self.reply_state().tokens.pop_front();
-        match token {
-            Some(piece) => {
-                self.reply_state().sampled += 1;
-                Token {
-                    status: TOKEN_SAMPLED,
-                    piece,
-                }
-            }
-            None => self.end_of_reply(),
-        }
+        self.0.record().live_responses += 1;
+        let handle = NonNull::from(Box::leak(Box::new(response))).cast::<c_void>();
+        // SAFETY: this fake made the handle and frees it only in `response_free`.
+        Some(unsafe { Response::from_raw(handle) })
     }
 
-    fn parse_delta(&self, _session: &mut Session, is_partial: bool) -> Delta {
-        self.record("parse_delta");
-        if let Some(failure) = self.script().parse_failure.clone() {
-            return self.fail_with(
-                &failure,
-                Delta {
-                    status: TL_FAILED,
-                    ..Delta::default()
-                },
-            );
-        }
-        if !is_partial {
-            return self.reply_state().final_delta.clone();
-        }
-        self.seen().partial_parses += 1;
-        self.reply_state().deltas.pop_front().unwrap_or_default()
+    fn response_head(&self, response: &Response) -> Head {
+        fake(response).head.clone()
     }
 
-    fn stats(&self, _session: &Session) -> Stats {
-        self.record("stats");
-        let (prompt_tokens, context_full) = {
-            let script = self.script();
-            (script.prompt_tokens, script.context_full)
-        };
-        Stats {
-            prompt_n: prompt_tokens,
-            prompt_decoded: prompt_tokens,
-            prompt_ms: 30.5,
-            predicted_n: self.reply_state().sampled,
-            predicted_ms: 40.0,
-            context_full,
-        }
+    fn response_body(&self, response: &Response) -> Vec<u8> {
+        fake(response).body.clone()
     }
 
-    fn last_error(&self, _session: &Session) -> String {
-        self.reply_state().error.clone()
-    }
-
-    fn free(&self, session: Session) {
-        self.record("free");
-        self.seen().freed.push(session.as_ptr() as usize);
-        self.reply_state().abort = None;
-        self.note("free");
-    }
-}
-
-impl FakeLlama {
-    fn end_of_reply(&self) -> Token {
-        let failure = self.script().token_failure.clone();
-        if failure.is_empty() {
-            return Token {
-                status: END_OF_REPLY,
-                piece: Vec::new(),
+    fn response_next(&self, response: &mut Response) -> Chunk {
+        // SAFETY: a live response of this fake; `&mut` keeps it to one caller.
+        let response = unsafe { &mut *response.as_ptr().cast::<FakeResponse>() };
+        if response.stopped() {
+            return Chunk {
+                status: CHUNK_LAST,
+                bytes: Vec::new(),
             };
         }
-        self.fail_with(
-            &failure,
-            Token {
-                status: TL_FAILED,
-                piece: Vec::new(),
-            },
-        )
+        if let Some(bytes) = response.chunks.pop_front() {
+            return Chunk {
+                status: CHUNK_MORE,
+                bytes,
+            };
+        }
+        if response.hangs {
+            response.wait_for_stop();
+        }
+        Chunk {
+            status: CHUNK_LAST,
+            bytes: Vec::new(),
+        }
+    }
+
+    fn response_free(&self, response: Response) {
+        // SAFETY: made by `server_request` with `Box::leak`, freed once.
+        drop(unsafe { Box::from_raw(response.as_ptr().cast::<FakeResponse>()) });
+        self.0.record().live_responses -= 1;
+    }
+
+    fn server_close(&self, server: Server) {
+        // SAFETY: made by `server_open` with `Box::leak`, closed once.
+        drop(unsafe { Box::from_raw(server.as_ptr().cast::<u8>()) });
+        let mut record = self.0.record();
+        record.live_servers -= 1;
+        record.closed_under_a_response |= record.live_responses > 0;
+        record.closes.push(thread_name());
     }
 }
 
-thread_local! {
-    static EXIT_NOTE: RefCell<Option<ExitNote>> = const { RefCell::new(None) };
-}
-
-/// Counts an engine thread as exited when its thread-local storage is torn down.
-struct ExitNote(Arc<Mutex<Seen>>);
-
-impl Drop for ExitNote {
-    fn drop(&mut self) {
-        lock(&self.0).engine_threads_exited += 1;
+impl FakeCalls {
+    fn answer(&self, seen: &Seen) -> FakeResponse {
+        let script = self.0.script();
+        match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/v1/models") => FakeResponse::full(
+                200,
+                &json!({"object": "list", "data": [{"id": "fake", "meta": {
+                    "n_ctx": script.n_ctx, "n_ctx_train": script.n_ctx_train,
+                }}]}),
+            ),
+            ("POST", "/v1/chat/completions") if script.chat_status != 200 => {
+                FakeResponse::full(script.chat_status, &script.chat_error)
+            }
+            ("POST", "/v1/chat/completions") => {
+                // A held reply is still going: it never sends its finish, which would let a
+                // reader see it end before a cancel reaches it.
+                let mut chunks: VecDeque<Vec<u8>> = script
+                    .chat_events
+                    .iter()
+                    .filter(|event| !(script.chat_hangs && finishes(event)))
+                    .map(|event| format!("data: {event}\n\n").into_bytes())
+                    .collect();
+                if !script.chat_hangs {
+                    chunks.push_back(b"data: [DONE]\n\n".to_vec());
+                }
+                FakeResponse {
+                    head: Head {
+                        status: 200,
+                        content_type: "text/event-stream".to_owned(),
+                        headers: vec![("Cache-Control".to_owned(), "no-cache".to_owned())],
+                        is_stream: true,
+                    },
+                    body: Vec::new(),
+                    chunks,
+                    hangs: script.chat_hangs,
+                    stop: None,
+                }
+            }
+            ("POST", "/tokenize") => {
+                let mut response = FakeResponse::full(200, &json!({"tokens": [1, 2, 3]}));
+                response
+                    .head
+                    .headers
+                    .push(("X-Fake".to_owned(), "yes".to_owned()));
+                response
+            }
+            ("POST", "/hang") => FakeResponse::full(200, &Value::Null),
+            _ => FakeResponse::full(
+                404,
+                &json!({"error": {"code": 404, "message": "Not Found", "type": "not_found_error"}}),
+            ),
+        }
     }
 }
 
-fn note_engine_thread_exit(seen: &Arc<Mutex<Seen>>) {
-    EXIT_NOTE.with(|note| {
-        note.borrow_mut()
-            .get_or_insert_with(|| ExitNote(Arc::clone(seen)));
-    });
+/// A stream event that ends the reply: a choice with a finish reason.
+fn finishes(event: &Value) -> bool {
+    event["choices"].as_array().is_some_and(|choices| {
+        choices
+            .iter()
+            .any(|choice| !choice["finish_reason"].is_null())
+    })
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+fn fake(response: &Response) -> &FakeResponse {
+    // SAFETY: a live response of this fake.
+    unsafe { &*response.as_ptr().cast::<FakeResponse>() }
 }

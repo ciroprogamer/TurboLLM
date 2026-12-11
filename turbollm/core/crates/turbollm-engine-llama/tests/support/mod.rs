@@ -44,8 +44,10 @@ pub fn spec(path: &Path, context_size: Option<u32>, threads: u32, backend: Backe
         path: path.to_path_buf(),
         context_size,
         threads,
+        requested_threads: None,
         backend,
         cache_dir: PathBuf::from("cache"),
+        llama: Default::default(),
     }
 }
 
@@ -100,6 +102,7 @@ pub fn target(threads: Option<u32>) -> LoadTarget {
         context_size: None,
         threads,
         backend: Backend::Auto,
+        llama: Default::default(),
     }
 }
 
@@ -131,15 +134,6 @@ pub async fn every_event(generation: &mut Generation) -> Result<Vec<EngineEvent>
         events.push(event);
     }
     Ok(events)
-}
-
-/// Text and reasoning only (`testing/EngineEvents.kt` `pieces`).
-pub fn pieces(events: &[EngineEvent]) -> Vec<EngineEvent> {
-    events
-        .iter()
-        .filter(|event| matches!(event, EngineEvent::Text(_) | EngineEvent::Reasoning(_)))
-        .cloned()
-        .collect()
 }
 
 pub async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {

@@ -1,26 +1,13 @@
-//! The request `tl_llama_prepare` reads (`LlamaWire.kt:10-20`, parsed by `chat_format.cpp:62-73`):
-//! OpenAI messages, the thinking switch and the template kwargs, each kwarg value already JSON.
-
-use std::collections::BTreeMap;
+//! A typed chat's messages as OpenAI chat messages, the shape llama-server's chat endpoint reads.
 
 use serde::Serialize;
+use serde_json::Value;
 use turbollm_engine::{ChatMessage, GenerateRequest, MessageContent, Role};
 
-/// The JSON for one reply's prompt, keys in the order the Kotlin SDK wrote them.
-pub fn prepare_request(request: &GenerateRequest) -> String {
-    let wire = PrepareRequest {
-        messages: request.messages.iter().map(WireMessage::from).collect(),
-        enable_thinking: request.params.enable_thinking,
-        chat_template_kwargs: &request.params.template_kwargs,
-    };
-    serde_json::to_string(&wire).expect("strings, a bool and a string map always serialise")
-}
-
-#[derive(Serialize)]
-struct PrepareRequest<'a> {
-    messages: Vec<WireMessage<'a>>,
-    enable_thinking: bool,
-    chat_template_kwargs: &'a BTreeMap<String, String>,
+/// The request's messages, in order.
+pub fn messages(request: &GenerateRequest) -> Value {
+    let wire: Vec<WireMessage<'_>> = request.messages.iter().map(WireMessage::from).collect();
+    serde_json::to_value(wire).expect("roles and text always serialise")
 }
 
 #[derive(Serialize)]
@@ -56,16 +43,13 @@ impl<'a> From<&'a MessageContent> for WireContent<'a> {
     fn from(content: &'a MessageContent) -> WireContent<'a> {
         match content {
             MessageContent::Text(text) => WireContent::Text(text),
-            MessageContent::Parts(parts) => {
-                WireContent::Parts(parts.iter().map(|text| TextPart::text(text)).collect())
-            }
+            MessageContent::Parts(parts) => WireContent::Parts(
+                parts
+                    .iter()
+                    .map(|text| TextPart { kind: "text", text })
+                    .collect(),
+            ),
         }
-    }
-}
-
-impl<'a> TextPart<'a> {
-    fn text(text: &'a str) -> TextPart<'a> {
-        TextPart { kind: "text", text }
     }
 }
 
@@ -79,26 +63,26 @@ fn openai_role(role: Role) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
+    use serde_json::json;
     use turbollm_engine::{ChatMessage, GenerationParams, MessageContent, Role};
 
     use super::*;
 
     #[test]
-    fn a_text_chat_is_written_as_openai_messages_with_the_thinking_switch() {
-        let request = request(
-            vec![
-                text(Role::System, "Be brief."),
-                text(Role::User, "Hi"),
-                text(Role::Assistant, "Hello."),
-            ],
-            params(false, &[]),
-        );
+    fn a_text_chat_is_written_as_openai_messages() {
+        let request = request(vec![
+            text(Role::System, "Be brief."),
+            text(Role::User, "Hi"),
+            text(Role::Assistant, "Hello."),
+        ]);
 
         assert_eq!(
-            prepare_request(&request),
-            r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello."}],"enable_thinking":false,"chat_template_kwargs":{}}"#
+            messages(&request),
+            json!([
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello."},
+            ])
         );
     }
 
@@ -110,59 +94,32 @@ mod tests {
         };
 
         assert_eq!(
-            prepare_request(&request(vec![parts], params(true, &[]))),
-            r#"{"messages":[{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}],"enable_thinking":true,"chat_template_kwargs":{}}"#
+            messages(&request(vec![parts])),
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": "one"},
+                {"type": "text", "text": "two"},
+            ]}])
         );
     }
 
     #[test]
-    fn template_kwargs_keep_their_values_as_json_encoded_strings() {
-        let request = request(
-            vec![text(Role::User, "Hi")],
-            params(
-                true,
-                &[("reasoning_effort", r#""high""#), ("budget", "512")],
-            ),
-        );
+    fn text_is_carried_unchanged() {
+        let request = request(vec![text(Role::User, "say \"é\"\n思😀")]);
 
-        assert_eq!(
-            prepare_request(&request),
-            r#"{"messages":[{"role":"user","content":"Hi"}],"enable_thinking":true,"chat_template_kwargs":{"budget":"512","reasoning_effort":"\"high\""}}"#
-        );
+        assert_eq!(messages(&request)[0]["content"], "say \"é\"\n思😀");
     }
 
-    #[test]
-    fn quotes_newlines_and_non_ascii_text_are_escaped_as_json() {
-        let request = request(
-            vec![text(Role::User, "say \"é\"\n思😀")],
-            params(false, &[]),
-        );
-
-        assert_eq!(
-            prepare_request(&request),
-            "{\"messages\":[{\"role\":\"user\",\"content\":\"say \\\"é\\\"\\n思😀\"}],\"enable_thinking\":false,\"chat_template_kwargs\":{}}"
-        );
-    }
-
-    fn request(messages: Vec<ChatMessage>, params: GenerationParams) -> GenerateRequest {
-        GenerateRequest { messages, params }
+    fn request(messages: Vec<ChatMessage>) -> GenerateRequest {
+        GenerateRequest {
+            messages,
+            params: GenerationParams::default(),
+        }
     }
 
     fn text(role: Role, text: &str) -> ChatMessage {
         ChatMessage {
             role,
             content: MessageContent::Text(text.to_owned()),
-        }
-    }
-
-    fn params(enable_thinking: bool, kwargs: &[(&str, &str)]) -> GenerationParams {
-        GenerationParams {
-            enable_thinking,
-            template_kwargs: kwargs
-                .iter()
-                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-                .collect::<BTreeMap<_, _>>(),
-            ..GenerationParams::default()
         }
     }
 }

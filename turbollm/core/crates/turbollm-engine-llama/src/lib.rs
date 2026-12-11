@@ -1,13 +1,13 @@
-//! llama.cpp as a TurboLLM engine: the session library's C function table, the CPU variant that
-//! runs on this device, UTF-8 framing of streamed tokens, the request a reply is prepared from, and
+//! llama.cpp as a TurboLLM engine: llama-server's own engine running in this process, reached
+//! through the engine library's C function table; the CPU variant that runs on this device; and
 //! the backend the in-process engine kind drives (arch 2.4.2).
 
 pub mod api;
 mod model;
 mod reply;
-pub mod utf8;
+mod server;
 pub mod variant;
-pub mod wire;
+mod wire;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,10 +20,7 @@ use turbollm_platform::HostFacts;
 
 use crate::api::{LlamaApi, LlamaCalls};
 
-pub use model::LlamaModel;
-
-/// The note a load that asked for the GPU carries (`LlamaCppEngine.kt:29`).
-pub const GPU_UNAVAILABLE_NOTE: &str = "GPU is not available for llama.cpp in M1; ran on CPU";
+pub use model::{ENGINE_LOG_FILE, LlamaModel};
 
 /// The name of every llama.cpp model's engine thread (`LlamaCppEngine.kt:31`).
 pub const ENGINE_THREAD_NAME: &str = "turbollm-llama";
@@ -36,7 +33,7 @@ pub type SharedCalls = Arc<dyn LlamaCalls + Send + Sync>;
 /// nowhere (they list no llama row).
 pub type LlamaLog = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// A session library that opened, and the file it came from.
+/// An engine library that opened, and the file it came from.
 pub struct LoadedLibrary {
     pub calls: SharedCalls,
     pub file: PathBuf,
@@ -44,7 +41,7 @@ pub struct LoadedLibrary {
 
 type LibraryOpener = Box<dyn Fn() -> Result<LoadedLibrary, EngineError> + Send + Sync>;
 
-/// llama.cpp for `InProcess`: the session library opens on the first load, once per backend
+/// llama.cpp for `InProcess`: the engine library opens on the first load, once per backend
 /// instance (T-9), and every model runs on its own `turbollm-llama` thread.
 pub struct LlamaBackend {
     descriptor: EngineDescriptor,
@@ -54,7 +51,7 @@ pub struct LlamaBackend {
 }
 
 impl LlamaBackend {
-    /// The best CPU variant of the session library from `library_dir`, or the loader's search path.
+    /// The best CPU variant of the engine library from `library_dir`, or the loader's search path.
     pub fn new(library_dir: Option<PathBuf>) -> LlamaBackend {
         LlamaBackend::over(move || native_library(library_dir.as_deref()))
     }
@@ -118,6 +115,12 @@ impl NativeBackend for LlamaBackend {
     ) -> Result<(LlamaModel, ModelInfo), EngineError> {
         LlamaModel::open(self.library()?, spec, ctl, &self.log)
     }
+
+    /// Opens the engine library if no load has yet; None when it cannot open here.
+    fn server_usage(&self) -> Option<String> {
+        let usage = self.library().ok()?.server_usage();
+        (!usage.is_empty()).then_some(usage)
+    }
 }
 
 fn native_library(library_dir: Option<&Path>) -> Result<LoadedLibrary, EngineError> {
@@ -135,7 +138,7 @@ fn llama_descriptor() -> EngineDescriptor {
         name: "llama.cpp (CPU)".to_owned(),
         kind: EngineKind::LlamaCpp,
         formats: vec![ModelFormat::Gguf],
-        backends: vec![Backend::Cpu],
+        backends: vec![Backend::Cpu, Backend::Gpu],
     }
 }
 

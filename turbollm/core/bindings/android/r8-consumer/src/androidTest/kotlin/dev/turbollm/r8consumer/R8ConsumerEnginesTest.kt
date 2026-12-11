@@ -131,7 +131,9 @@ class R8ConsumerEnginesTest {
     }
 
     private fun describe(event: CoreEngineEvent): String = when (event) {
+        is CoreEngineEvent.PrefillProgress -> "PrefillProgress"
         is CoreEngineEvent.Prefilled -> "Prefilled"
+        is CoreEngineEvent.Drafted -> "Drafted"
         is CoreEngineEvent.Text -> "Text:${event.text}"
         is CoreEngineEvent.Reasoning -> "Reasoning:${event.text}"
         is CoreEngineEvent.Done -> "Done"

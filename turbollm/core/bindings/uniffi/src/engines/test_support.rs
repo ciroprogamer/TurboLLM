@@ -97,6 +97,7 @@ pub(crate) fn target(model: &str) -> CoreLoadTarget {
         context_size: Some(2048),
         threads: Some(2),
         backend: CoreBackend::Cpu,
+        llama: None,
     }
 }
 

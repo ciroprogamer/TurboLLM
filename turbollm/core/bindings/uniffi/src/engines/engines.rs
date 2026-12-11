@@ -10,8 +10,8 @@ use std::thread;
 use tokio::task::JoinError;
 use turbollm_core::engines::{Engines, EnginesConfig};
 use turbollm_engine::{
-    Engine, EngineError, EngineId, EngineManager, GenerateRequest, InvalidReason, LoadJournal,
-    LoadTarget,
+    CancelFlag, Engine, EngineError, EngineId, EngineManager, GenerateRequest, InvalidReason,
+    LoadJournal, LoadTarget, ServeRequest,
 };
 
 use crate::engines::claim::CoreLoadClaim;
@@ -22,6 +22,7 @@ use crate::engines::dto::{
 use crate::engines::failure::CoreEngineException;
 use crate::engines::foreign::{CoreForeignBackend, foreign_engine, refuse_reentry};
 use crate::engines::generation::CoreGeneration;
+use crate::engines::serve::{CoreServeRequest, CoreServedResponse, CoreServedSocket};
 
 const SHUTDOWN_THREAD_NAME: &str = "turbollm-shutdown";
 
@@ -87,6 +88,15 @@ impl CoreEngines {
         Ok(resolved.to_string())
     }
 
+    /// llama-server's `--version` and `--help` text when engine `engine` runs llama-server's own
+    /// engine (the options a load's `llama.args` take), else None. Blocking: the first call may
+    /// open the engine's native library, so call it off the main thread.
+    pub fn server_usage(&self, engine: String) -> Result<Option<String>, CoreEngineException> {
+        refuse_reentry()?;
+        let engine = self.manager().catalog().engine(&EngineId::new(engine))?;
+        Ok(engine.server_usage())
+    }
+
     pub fn snapshot(&self) -> Result<CoreEngineSnapshot, CoreEngineException> {
         refuse_reentry()?;
         Ok(self.manager().snapshot().into())
@@ -137,6 +147,42 @@ impl CoreEngines {
         )
         .await?;
         Ok(Arc::new(CoreGeneration::new(generation)))
+    }
+
+    /// Passes a request to the loaded model's own server (the in-app llama.cpp engine runs
+    /// llama-server's): every llama-server API path, answered by llama-server's handlers. The model
+    /// schedules requests itself, so this waits for no gate slot. Dropping the future before the
+    /// response comes back stops the request.
+    pub async fn serve(
+        &self,
+        request: CoreServeRequest,
+    ) -> Result<Arc<CoreServedResponse>, CoreEngineException> {
+        refuse_reentry()?;
+        let manager = self.manager().clone();
+        let request = ServeRequest::from(request);
+        let response = on_core(&self.engines, async move {
+            manager.serve(request, CancelFlag::new()).await
+        })
+        .await?;
+        Ok(Arc::new(CoreServedResponse::new(
+            Arc::clone(&self.engines),
+            response,
+        )))
+    }
+
+    /// A WebSocket session with the loaded model's own server: llama-server's `/v1/realtime`, the
+    /// only socket it serves (the request's path, query and headers are read). Refused when no
+    /// model is loaded or its engine has no server of its own.
+    pub fn open_socket(
+        &self,
+        request: CoreServeRequest,
+    ) -> Result<Arc<CoreServedSocket>, CoreEngineException> {
+        refuse_reentry()?;
+        let socket = self.manager().open_socket(ServeRequest::from(request))?;
+        Ok(Arc::new(CoreServedSocket::new(
+            Arc::clone(&self.engines),
+            socket,
+        )))
     }
 
     /// Unloads, then refuses every call with `Closed`; a successor waiting on this core continues. Once
@@ -555,6 +601,37 @@ mod tests {
 
         assert_eq!(refused.code, CoreFailureCode::InvalidRequest);
         assert_eq!(refused.param.as_deref(), Some("after_revision"));
+    }
+
+    fn serve_request() -> CoreServeRequest {
+        CoreServeRequest {
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            query: None,
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn serving_with_nothing_loaded_is_model_not_loaded() {
+        let c = replying(vec![]);
+
+        let refused = finish(c.core.serve(serve_request())).err().unwrap();
+
+        assert_eq!(code(refused), CoreFailureCode::ModelNotLoaded);
+    }
+
+    #[test]
+    fn a_model_whose_engine_has_no_server_refuses_to_serve_and_says_so() {
+        let c = replying(vec![]);
+        load(&c.core, "org/a");
+
+        let refused = failure_of(finish(c.core.serve(serve_request())).err().unwrap());
+
+        assert_eq!(refused.code, CoreFailureCode::EngineFailure);
+        assert_eq!(refused.detail, turbollm_engine::NOT_SERVED);
     }
 
     #[test]

@@ -32,5 +32,6 @@ pub mod engines;
 pub mod failure;
 pub mod foreign;
 pub mod generation;
+pub mod serve;
 #[cfg(test)]
 mod test_support;

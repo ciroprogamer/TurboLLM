@@ -11,9 +11,9 @@ use std::time::Duration;
 use turbollm_core::engines::EnginesConfig;
 use turbollm_engine::{
     Availability, Backend, ChatMessage, EngineDescriptor, EngineError, EngineEvent, EngineId,
-    EngineKind, EngineState, FinishReason, GenerateRequest, GenerationParams, InvalidReason,
-    LoadSpec, LoadTarget, LoadedModelInfo, MessageContent, ModelFormat, ModelInfo, ModelRef, Role,
-    Snapshot,
+    EngineKind, EngineState, FinishReason, FlashAttention, GenerateRequest, GenerationParams,
+    InvalidReason, KvAllocation, KvCacheType, LlamaGpuApi, LlamaMode, LlamaSettings, LoadSpec,
+    LoadTarget, LoadedModelInfo, MessageContent, ModelFormat, ModelInfo, ModelRef, Role, Snapshot,
 };
 
 use crate::engines::failure::CoreFailure;
@@ -35,6 +35,65 @@ pub enum CoreBackend {
     Auto,
     Cpu,
     Gpu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CoreLlamaMode {
+    Auto,
+    Cpu,
+    Hybrid,
+    Gpu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CoreLlamaGpuApi {
+    Auto,
+    OpenCl,
+    Vulkan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CoreKvAllocation {
+    Default,
+    Grow,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CoreKvCacheType {
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CoreFlashAttention {
+    Auto,
+    Off,
+    On,
+}
+
+/// llama.cpp's load settings (`LlamaSettings`); other engines ignore them.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CoreLlamaSettings {
+    pub mode: CoreLlamaMode,
+    pub gpu_api: CoreLlamaGpuApi,
+    pub gpu_layers: Option<i32>,
+    pub kv_allocation: CoreKvAllocation,
+    pub kv_type_k: CoreKvCacheType,
+    pub kv_type_v: CoreKvCacheType,
+    pub flash_attention: CoreFlashAttention,
+    pub batch_size: Option<i32>,
+    pub repack: bool,
+    /// A DFlash-family draft's path, for speculative decoding.
+    #[uniffi(default = None)]
+    pub draft_model: Option<String>,
+    /// The most tokens the draft proposes per step, never more than its block; absent: 4.
+    #[uniffi(default = None)]
+    pub draft_max: Option<i32>,
+    /// llama-server's own command-line options, after those the fields above give, so they win.
+    #[uniffi(default = [])]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -64,6 +123,12 @@ pub enum CoreMessageContent {
 
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum CoreEngineEvent {
+    PrefillProgress {
+        processed: i32,
+        cached: i32,
+        total: i32,
+        elapsed_ms: f64,
+    },
     Prefilled {
         prompt_tokens: i32,
         prompt_ms: f64,
@@ -73,6 +138,10 @@ pub enum CoreEngineEvent {
     },
     Reasoning {
         text: String,
+    },
+    Drafted {
+        proposed: i32,
+        accepted: i32,
     },
     Done {
         reason: CoreFinishReason,
@@ -141,6 +210,9 @@ pub struct CoreLoadTarget {
     pub context_size: Option<i32>,
     pub threads: Option<i32>,
     pub backend: CoreBackend,
+    /// Absent: llama.cpp's defaults (`LlamaSettings::default`).
+    #[uniffi(default = None)]
+    pub llama: Option<CoreLlamaSettings>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -154,6 +226,9 @@ pub struct CoreLoadedModel {
     pub trained_context: Option<i32>,
     pub backend: CoreBackend,
     pub notes: Vec<String>,
+    /// The model answers llama-server's HTTP API itself (`CoreEngines.serve`).
+    #[uniffi(default = false)]
+    pub serves: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -192,6 +267,8 @@ pub struct CoreLoadSpec {
     pub threads: i32,
     pub backend: CoreBackend,
     pub cache_dir: String,
+    #[uniffi(default = None)]
+    pub llama: Option<CoreLlamaSettings>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -206,6 +283,73 @@ same_variants!(CoreModelFormat <=> ModelFormat { Gguf, Litertlm });
 same_variants!(CoreEngineKind <=> EngineKind { LlamaCpp, LitertLm });
 same_variants!(CoreBackend <=> Backend { Auto, Cpu, Gpu });
 same_variants!(CoreFinishReason <=> FinishReason { Stop, Length });
+same_variants!(CoreLlamaMode <=> LlamaMode {
+    Auto,
+    Cpu,
+    Hybrid,
+    Gpu
+});
+same_variants!(CoreLlamaGpuApi <=> LlamaGpuApi {
+    Auto,
+    OpenCl,
+    Vulkan
+});
+same_variants!(CoreKvAllocation <=> KvAllocation {
+    Default,
+    Grow,
+    Full
+});
+same_variants!(CoreKvCacheType <=> KvCacheType { F16, Q8_0, Q4_0 });
+same_variants!(CoreFlashAttention <=> FlashAttention { Auto, Off, On });
+
+impl From<LlamaSettings> for CoreLlamaSettings {
+    fn from(settings: LlamaSettings) -> Self {
+        CoreLlamaSettings {
+            mode: settings.mode.into(),
+            gpu_api: settings.gpu_api.into(),
+            gpu_layers: settings.gpu_layers.map(saturated),
+            kv_allocation: settings.kv_allocation.into(),
+            kv_type_k: settings.kv_type_k.into(),
+            kv_type_v: settings.kv_type_v.into(),
+            flash_attention: settings.flash_attention.into(),
+            batch_size: settings.batch_size.map(saturated),
+            repack: settings.repack,
+            draft_model: settings
+                .draft_model
+                .map(|path| path.to_string_lossy().into_owned()),
+            draft_max: settings.draft_max.map(saturated),
+            args: settings.args,
+        }
+    }
+}
+
+impl TryFrom<CoreLlamaSettings> for LlamaSettings {
+    type Error = EngineError;
+
+    fn try_from(settings: CoreLlamaSettings) -> Result<Self, EngineError> {
+        Ok(LlamaSettings {
+            mode: settings.mode.into(),
+            gpu_api: settings.gpu_api.into(),
+            gpu_layers: optional_count(settings.gpu_layers, "llama.gpu_layers")?,
+            kv_allocation: settings.kv_allocation.into(),
+            kv_type_k: settings.kv_type_k.into(),
+            kv_type_v: settings.kv_type_v.into(),
+            flash_attention: settings.flash_attention.into(),
+            batch_size: optional_count(settings.batch_size, "llama.batch_size")?,
+            repack: settings.repack,
+            draft_model: settings
+                .draft_model
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+            draft_max: optional_count(settings.draft_max, "llama.draft_max")?,
+            args: settings.args,
+        })
+    }
+}
+
+fn llama_settings(settings: Option<CoreLlamaSettings>) -> Result<LlamaSettings, EngineError> {
+    settings.map_or_else(|| Ok(LlamaSettings::default()), LlamaSettings::try_from)
+}
 same_variants!(CoreChatRole <=> Role {
     System,
     User,
@@ -301,6 +445,17 @@ impl TryFrom<CoreGenerateRequest> for GenerateRequest {
 impl From<EngineEvent> for CoreEngineEvent {
     fn from(event: EngineEvent) -> Self {
         match event {
+            EngineEvent::PrefillProgress {
+                processed,
+                cached,
+                total,
+                elapsed_ms,
+            } => CoreEngineEvent::PrefillProgress {
+                processed: saturated(processed),
+                cached: saturated(cached),
+                total: saturated(total),
+                elapsed_ms,
+            },
             EngineEvent::Prefilled {
                 prompt_tokens,
                 prompt_ms,
@@ -310,6 +465,10 @@ impl From<EngineEvent> for CoreEngineEvent {
             },
             EngineEvent::Text(text) => CoreEngineEvent::Text { text },
             EngineEvent::Reasoning(text) => CoreEngineEvent::Reasoning { text },
+            EngineEvent::Drafted { proposed, accepted } => CoreEngineEvent::Drafted {
+                proposed: saturated(proposed),
+                accepted: saturated(accepted),
+            },
             EngineEvent::Done {
                 reason,
                 prompt_tokens,
@@ -332,6 +491,17 @@ impl TryFrom<CoreEngineEvent> for EngineEvent {
 
     fn try_from(event: CoreEngineEvent) -> Result<Self, EngineError> {
         Ok(match event {
+            CoreEngineEvent::PrefillProgress {
+                processed,
+                cached,
+                total,
+                elapsed_ms,
+            } => EngineEvent::PrefillProgress {
+                processed: count(processed, "processed")?,
+                cached: count(cached, "cached")?,
+                total: count(total, "total")?,
+                elapsed_ms,
+            },
             CoreEngineEvent::Prefilled {
                 prompt_tokens,
                 prompt_ms,
@@ -341,6 +511,10 @@ impl TryFrom<CoreEngineEvent> for EngineEvent {
             },
             CoreEngineEvent::Text { text } => EngineEvent::Text(text),
             CoreEngineEvent::Reasoning { text } => EngineEvent::Reasoning(text),
+            CoreEngineEvent::Drafted { proposed, accepted } => EngineEvent::Drafted {
+                proposed: count(proposed, "proposed")?,
+                accepted: count(accepted, "accepted")?,
+            },
             CoreEngineEvent::Done {
                 reason,
                 prompt_tokens,
@@ -430,6 +604,7 @@ impl From<LoadTarget> for CoreLoadTarget {
             context_size: target.context_size.map(saturated),
             threads: target.threads.map(saturated),
             backend: target.backend.into(),
+            llama: Some(target.llama.into()),
         }
     }
 }
@@ -447,6 +622,7 @@ impl TryFrom<CoreLoadTarget> for LoadTarget {
             context_size: optional_count(target.context_size, "context_size")?,
             threads: optional_count(target.threads, "threads")?,
             backend: target.backend.into(),
+            llama: llama_settings(target.llama)?,
         })
     }
 }
@@ -459,6 +635,7 @@ impl From<LoadSpec> for CoreLoadSpec {
             threads: saturated(spec.threads),
             backend: spec.backend.into(),
             cache_dir: path_text(&spec.cache_dir),
+            llama: Some(spec.llama.into()),
         }
     }
 }
@@ -471,8 +648,10 @@ impl TryFrom<CoreLoadSpec> for LoadSpec {
             path: PathBuf::from(spec.path),
             context_size: optional_count(spec.context_size, "context_size")?,
             threads: count(spec.threads, "threads")?,
+            requested_threads: None,
             backend: spec.backend.into(),
             cache_dir: PathBuf::from(spec.cache_dir),
+            llama: llama_settings(spec.llama)?,
         })
     }
 }
@@ -514,6 +693,7 @@ impl From<LoadedModelInfo> for CoreLoadedModel {
             trained_context: info.trained_context,
             backend: info.backend,
             notes: info.notes,
+            serves: model.serves,
         }
     }
 }
@@ -535,6 +715,7 @@ impl TryFrom<CoreLoadedModel> for LoadedModelInfo {
             engine: EngineId::new(model.engine_id),
             kind: model.engine_kind.into(),
             info: info.try_into()?,
+            serves: model.serves,
         })
     }
 }
@@ -763,6 +944,7 @@ mod tests {
             engine: EngineId::new(EngineId::LLAMA_CPP_CPU),
             kind: EngineKind::LlamaCpp,
             info: model_info(),
+            serves: false,
         }
     }
 
@@ -777,6 +959,7 @@ mod tests {
             trained_context: Some(40_960),
             backend: CoreBackend::Cpu,
             notes: vec![text("GPU is not available for llama.cpp in M1; ran on CPU")],
+            serves: false,
         }
     }
 
@@ -835,6 +1018,24 @@ mod tests {
             context_size: Some(4096),
             threads: Some(4),
             backend: CoreBackend::Auto,
+            llama: Some(core_llama_defaults()),
+        }
+    }
+
+    fn core_llama_defaults() -> CoreLlamaSettings {
+        CoreLlamaSettings {
+            mode: CoreLlamaMode::Auto,
+            gpu_api: CoreLlamaGpuApi::Auto,
+            gpu_layers: None,
+            kv_allocation: CoreKvAllocation::Default,
+            kv_type_k: CoreKvCacheType::F16,
+            kv_type_v: CoreKvCacheType::F16,
+            flash_attention: CoreFlashAttention::Auto,
+            batch_size: None,
+            repack: true,
+            draft_model: None,
+            draft_max: None,
+            args: Vec::new(),
         }
     }
 
@@ -951,6 +1152,20 @@ mod tests {
     #[test]
     fn engine_events_mirror_the_domain() {
         assert_mirrors(
+            EngineEvent::PrefillProgress {
+                processed: 512,
+                cached: 40,
+                total: 900,
+                elapsed_ms: 1250.5,
+            },
+            CoreEngineEvent::PrefillProgress {
+                processed: 512,
+                cached: 40,
+                total: 900,
+                elapsed_ms: 1250.5,
+            },
+        );
+        assert_mirrors(
             EngineEvent::Prefilled {
                 prompt_tokens: 12,
                 prompt_ms: 3.5,
@@ -967,6 +1182,16 @@ mod tests {
         assert_mirrors(
             EngineEvent::Reasoning(text("hmm")),
             CoreEngineEvent::Reasoning { text: text("hmm") },
+        );
+        assert_mirrors(
+            EngineEvent::Drafted {
+                proposed: 40,
+                accepted: 31,
+            },
+            CoreEngineEvent::Drafted {
+                proposed: 40,
+                accepted: 31,
+            },
         );
         assert_mirrors(
             EngineEvent::Done {
@@ -1053,8 +1278,67 @@ mod tests {
             context_size: Some(4096),
             threads: Some(4),
             backend: Backend::Auto,
+            llama: LlamaSettings::default(),
         };
         assert_mirrors(target, core_target());
+    }
+
+    #[test]
+    fn llama_settings_mirror_the_domain() {
+        let settings = LlamaSettings {
+            mode: LlamaMode::Hybrid,
+            gpu_api: LlamaGpuApi::OpenCl,
+            gpu_layers: Some(12),
+            kv_allocation: KvAllocation::Full,
+            kv_type_k: KvCacheType::Q8_0,
+            kv_type_v: KvCacheType::Q4_0,
+            flash_attention: FlashAttention::On,
+            batch_size: Some(1024),
+            repack: false,
+            draft_model: Some(PathBuf::from("/sdcard/lfm3-dspark.gguf")),
+            draft_max: Some(6),
+            args: vec!["--min-p".to_owned(), "0.05".to_owned()],
+        };
+        let kotlin = CoreLlamaSettings {
+            mode: CoreLlamaMode::Hybrid,
+            gpu_api: CoreLlamaGpuApi::OpenCl,
+            gpu_layers: Some(12),
+            kv_allocation: CoreKvAllocation::Full,
+            kv_type_k: CoreKvCacheType::Q8_0,
+            kv_type_v: CoreKvCacheType::Q4_0,
+            flash_attention: CoreFlashAttention::On,
+            batch_size: Some(1024),
+            repack: false,
+            draft_model: Some(text("/sdcard/lfm3-dspark.gguf")),
+            draft_max: Some(6),
+            args: vec!["--min-p".to_owned(), "0.05".to_owned()],
+        };
+        assert_mirrors(settings, kotlin);
+    }
+
+    #[test]
+    fn a_target_without_llama_settings_gets_the_defaults() {
+        let kotlin = CoreLoadTarget {
+            llama: None,
+            ..core_target()
+        };
+        let target = LoadTarget::try_from(kotlin).unwrap();
+        assert_eq!(target.llama, LlamaSettings::default());
+    }
+
+    #[test]
+    fn negative_llama_counts_are_invalid_requests_naming_the_field() {
+        let kotlin = CoreLoadTarget {
+            llama: Some(CoreLlamaSettings {
+                gpu_layers: Some(-1),
+                ..core_llama_defaults()
+            }),
+            ..core_target()
+        };
+        assert_eq!(
+            refused_field::<LoadTarget, _>(kotlin).as_deref(),
+            Some("llama.gpu_layers")
+        );
     }
 
     #[test]
@@ -1068,6 +1352,7 @@ mod tests {
             context_size: None,
             threads: None,
             backend: Backend::Gpu,
+            llama: LlamaSettings::default(),
         };
         let kotlin = CoreLoadTarget {
             ref_kind: CoreModelRefKind::Installed,
@@ -1089,8 +1374,10 @@ mod tests {
             path: PathBuf::from("/models/qwen3.litertlm"),
             context_size: Some(2048),
             threads: 6,
+            requested_threads: None,
             backend: Backend::Gpu,
             cache_dir: PathBuf::from("/data/cache"),
+            llama: LlamaSettings::default(),
         };
         let kotlin = CoreLoadSpec {
             path: text("/models/qwen3.litertlm"),
@@ -1098,6 +1385,7 @@ mod tests {
             threads: 6,
             backend: CoreBackend::Gpu,
             cache_dir: text("/data/cache"),
+            llama: Some(core_llama_defaults()),
         };
         assert_mirrors(spec, kotlin);
     }

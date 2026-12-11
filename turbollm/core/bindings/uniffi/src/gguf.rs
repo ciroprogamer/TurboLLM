@@ -185,6 +185,9 @@ mod tests {
             ssm_conv_kernel: 4,
             per_layer_embd_bytes: 0,
             chat_template: String::new(),
+            tags: Vec::new(),
+            base_model_name: String::new(),
+            base_model_repo: String::new(),
             data_end: 15_859_712,
         }
     }

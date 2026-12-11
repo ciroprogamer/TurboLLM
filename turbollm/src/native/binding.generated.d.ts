@@ -37,6 +37,9 @@ export interface GgufMeta {
   dataEnd: number
   perLayerEmbdBytes: number
   chatTemplate: string
+  tags: Array<string>
+  baseModelName: string
+  baseModelRepo: string
 }
 
 /**

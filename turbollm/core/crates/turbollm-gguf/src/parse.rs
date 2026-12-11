@@ -9,10 +9,12 @@ use crate::source::ReadAt;
 use crate::tensors::{DEFAULT_ALIGNMENT, TensorLayout, read_tensor_layout};
 use crate::value::{
     T_STRING, for_each_number, js_max, read_bool_array, read_number_or_max, read_scalar,
-    read_string, skip_value,
+    read_string, read_string_array, skip_value,
 };
 
 const MAGIC: u32 = 0x4655_4747;
+/// `general.tags` entries kept: a real file lists a handful.
+const MAX_TAGS: usize = 64;
 
 pub(crate) fn parse_header<R: ReadAt>(reader: &mut Reader<R>) -> Result<GgufMeta, GgufError> {
     if reader.u32()? != MAGIC {
@@ -62,6 +64,9 @@ struct HeaderFields {
     has_chat_template: bool,
     reasoning_effort: bool,
     chat_template: String,
+    tags: Vec<String>,
+    base_model_name: String,
+    base_model_repo: String,
 }
 
 impl Default for HeaderFields {
@@ -92,6 +97,9 @@ impl Default for HeaderFields {
             has_chat_template: false,
             reasoning_effort: false,
             chat_template: String::new(),
+            tags: Vec::new(),
+            base_model_name: String::new(),
+            base_model_repo: String::new(),
         }
     }
 }
@@ -117,6 +125,12 @@ impl HeaderFields {
             self.size_label = Some(read_scalar(r, t)?.into_js_string());
         } else if key == "general.alignment" {
             self.alignment = read_scalar(r, t)?.to_number();
+        } else if key == "general.tags" {
+            self.tags = read_string_array(r, t, MAX_TAGS)?;
+        } else if key == "general.base_model.0.name" {
+            self.base_model_name = read_text(r, t)?;
+        } else if key == "general.base_model.0.repo_url" {
+            self.base_model_repo = hugging_face_repo(&read_text(r, t)?);
         } else if key.ends_with(".context_length") {
             self.native_ctx = read_number_or_max(r, t)?;
         } else if key.ends_with(".block_count") {
@@ -234,7 +248,40 @@ impl HeaderFields {
             data_end: layout.data_end,
             per_layer_embd_bytes: layout.per_layer_embd_bytes,
             chat_template: self.chat_template,
+            tags: self.tags,
+            base_model_name: self.base_model_name,
+            base_model_repo: self.base_model_repo,
         }
+    }
+}
+
+/// A string value; any other value is consumed and reads as empty.
+fn read_text<R: ReadAt>(reader: &mut Reader<R>, value_type: u32) -> Result<String, GgufError> {
+    if value_type != T_STRING {
+        skip_value(reader, value_type)?;
+        return Ok(String::new());
+    }
+    Ok(read_scalar(reader, value_type)?.into_js_string())
+}
+
+/// `owner/repo` of a Hugging Face model URL (`https://huggingface.co/owner/repo`, `hf.co` too, with or without a
+/// trailing path); empty for anything else.
+fn hugging_face_repo(url: &str) -> String {
+    let rest = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let Some(path) = rest
+        .strip_prefix("huggingface.co/")
+        .or_else(|| rest.strip_prefix("hf.co/"))
+    else {
+        return String::new();
+    };
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    match (parts.next(), parts.next()) {
+        (Some(owner), Some(repo)) => format!("{owner}/{repo}"),
+        _ => String::new(),
     }
 }
 
@@ -329,6 +376,78 @@ mod tests {
         let meta = header(&[string_pair("tokenizer.chat_template", template)], &[]);
         assert_eq!(meta.chat_template, template);
         assert!(meta.has_chat_template && meta.reasoning_effort);
+    }
+
+    fn string_array_pair(key: &str, values: &[&str]) -> Vec<u8> {
+        let mut bytes = text(key);
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend(STRING_VALUE.to_le_bytes());
+        bytes.extend((values.len() as u64).to_le_bytes());
+        for value in values {
+            bytes.extend(text(value));
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_draft_models_tags_and_base_model_are_read() {
+        let meta = header(
+            &[
+                string_pair("general.architecture", "dflash"),
+                string_array_pair(
+                    "general.tags",
+                    &["speculative-decoding", "dspark", "draft-model"],
+                ),
+                string_pair("general.base_model.0.name", "LFM3 1.7B"),
+                string_pair(
+                    "general.base_model.0.repo_url",
+                    "https://huggingface.co/LiquidAI/LFM3-1.7B",
+                ),
+                uint32_pair("dflash.block_size", 8),
+            ],
+            &[],
+        );
+        assert_eq!(meta.arch, "dflash");
+        assert_eq!(meta.tags, ["speculative-decoding", "dspark", "draft-model"]);
+        assert_eq!(meta.base_model_name, "LFM3 1.7B");
+        assert_eq!(meta.base_model_repo, "LiquidAI/LFM3-1.7B");
+    }
+
+    #[test]
+    fn tags_and_base_model_are_empty_when_absent_or_of_another_type() {
+        let absent = header(&[], &[]);
+        assert!(
+            absent.tags.is_empty()
+                && absent.base_model_name.is_empty()
+                && absent.base_model_repo.is_empty()
+        );
+        let other = header(
+            &[
+                uint32_pair("general.tags", 3),
+                uint32_pair("general.base_model.0.name", 4),
+            ],
+            &[],
+        );
+        assert!(other.tags.is_empty() && other.base_model_name.is_empty());
+    }
+
+    #[test]
+    fn only_a_hugging_face_url_names_a_repo() {
+        assert_eq!(
+            hugging_face_repo("https://huggingface.co/LiquidAI/LFM3-1.7B"),
+            "LiquidAI/LFM3-1.7B"
+        );
+        assert_eq!(
+            hugging_face_repo("https://hf.co/owner/repo/tree/main"),
+            "owner/repo"
+        );
+        assert_eq!(
+            hugging_face_repo("https://www.huggingface.co/owner/repo/"),
+            "owner/repo"
+        );
+        assert_eq!(hugging_face_repo("https://github.com/owner/repo"), "");
+        assert_eq!(hugging_face_repo("https://huggingface.co/owner"), "");
+        assert_eq!(hugging_face_repo(""), "");
     }
 
     #[test]

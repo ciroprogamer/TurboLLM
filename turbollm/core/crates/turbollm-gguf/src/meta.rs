@@ -34,4 +34,10 @@ pub struct GgufMeta {
     pub per_layer_embd_bytes: u64,
     /// The `tokenizer.chat_template` string; empty when absent or not a string.
     pub chat_template: String,
+    /// `general.tags` (a draft model carries `draft-model`); empty when absent.
+    pub tags: Vec<String>,
+    /// `general.base_model.0.name`: the model this one was made from (a draft names the model it drafts for).
+    pub base_model_name: String,
+    /// `general.base_model.0.repo_url` as `owner/repo` when it is a Hugging Face URL; empty otherwise.
+    pub base_model_repo: String,
 }

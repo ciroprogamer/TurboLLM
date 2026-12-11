@@ -43,6 +43,9 @@ pub struct GgufMeta {
     pub data_end: f64,
     pub per_layer_embd_bytes: f64,
     pub chat_template: String,
+    pub tags: Vec<String>,
+    pub base_model_name: String,
+    pub base_model_repo: String,
 }
 
 #[napi(object)]
@@ -184,6 +187,9 @@ impl From<gguf::GgufMeta> for GgufMeta {
             data_end: meta.data_end as f64,
             per_layer_embd_bytes: meta.per_layer_embd_bytes as f64,
             chat_template: meta.chat_template,
+            tags: meta.tags,
+            base_model_name: meta.base_model_name,
+            base_model_repo: meta.base_model_repo,
         }
     }
 }
@@ -251,6 +257,9 @@ mod tests {
             data_end: 15_859_712,
             per_layer_embd_bytes: 4_700_000_000,
             chat_template: "{{ messages }}".to_string(),
+            tags: vec!["draft-model".to_string()],
+            base_model_name: "LFM3 1.7B".to_string(),
+            base_model_repo: "LiquidAI/LFM3-1.7B".to_string(),
         }
     }
 
@@ -293,6 +302,11 @@ mod tests {
         assert_eq!(js.data_end, 15_859_712.0);
         assert_eq!(js.per_layer_embd_bytes, 4_700_000_000.0);
         assert_eq!(js.chat_template, "{{ messages }}");
+        assert_eq!(js.tags, vec!["draft-model".to_string()]);
+        assert_eq!(
+            (js.base_model_name.as_str(), js.base_model_repo.as_str()),
+            ("LFM3 1.7B", "LiquidAI/LFM3-1.7B")
+        );
     }
 
     #[test]

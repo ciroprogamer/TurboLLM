@@ -161,6 +161,33 @@ pub(crate) fn read_bool_array<R: ReadAt>(
     Ok(mask)
 }
 
+/// The strings of a string array, at most `limit` of them (the rest are consumed). A value that is not an array of
+/// strings is consumed and reads as none.
+pub(crate) fn read_string_array<R: ReadAt>(
+    reader: &mut Reader<R>,
+    value_type: u32,
+    limit: usize,
+) -> Result<Vec<String>, GgufError> {
+    if value_type != T_ARRAY {
+        skip_value(reader, value_type)?;
+        return Ok(Vec::new());
+    }
+    let element_type = reader.u32()?;
+    let count = reader.u64()?;
+    if element_type != T_STRING {
+        reader.skip(count.saturating_mul(scalar_size(element_type)));
+        return Ok(Vec::new());
+    }
+    let mut strings = Vec::new();
+    for _ in 0..count {
+        let text = read_string(reader)?;
+        if strings.len() < limit {
+            strings.push(text);
+        }
+    }
+    Ok(strings)
+}
+
 fn scalar_size(value_type: u32) -> u64 {
     match value_type {
         T_UINT8 | T_INT8 | T_BOOL => 1,

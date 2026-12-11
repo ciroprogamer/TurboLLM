@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 )
@@ -39,7 +38,7 @@ type ProcInfo struct {
 	TopThread string  `json:"topThread"`
 }
 
-// Sample is the meter at one tick (one JSONL line with --meter json or --log).
+// Sample is the meter at one tick (a sample record).
 type Sample struct {
 	T       float64 `json:"t"`
 	Phase   string  `json:"phase"`
@@ -60,6 +59,7 @@ type Sample struct {
 		Phase  string  `json:"phase"`
 		Inst   float64 `json:"instTps"`
 		Avg    float64 `json:"avgTps"`
+		Rated  bool    `json:"-"` // Inst is a rate (two polls seen)
 	} `json:"daemon,omitempty"`
 	Engine *struct {
 		Decoded int     `json:"nDecoded"`
@@ -92,6 +92,7 @@ type Meter struct {
 	daemonPrevTok int
 	daemonPrevAt  time.Time
 	daemonInst    float64
+	daemonRated   bool // two polls seen: daemonInst is a rate
 	daemonBaseTok int
 	daemonBaseAt  time.Time
 
@@ -189,6 +190,7 @@ func (m *Meter) Daemon(phase string, outputTokens int, at time.Time) {
 	if !m.daemonPrevAt.IsZero() {
 		if dt := at.Sub(m.daemonPrevAt).Seconds(); dt > 0 && outputTokens >= m.daemonPrevTok {
 			m.daemonInst = float64(outputTokens-m.daemonPrevTok) / dt
+			m.daemonRated = true
 		}
 	}
 	m.daemonPrevTok, m.daemonPrevAt = outputTokens, at
@@ -256,7 +258,8 @@ func (m *Meter) Tick() Sample {
 			Phase  string  `json:"phase"`
 			Inst   float64 `json:"instTps"`
 			Avg    float64 `json:"avgTps"`
-		}{Tokens: m.daemonTokens, Phase: m.daemonPhase, Inst: round(m.daemonInst, 1)}
+			Rated  bool    `json:"-"`
+		}{Tokens: m.daemonTokens, Phase: m.daemonPhase, Inst: round(m.daemonInst, 1), Rated: m.daemonRated}
 		if !m.daemonBaseAt.IsZero() {
 			if span := m.daemonAt.Sub(m.daemonBaseAt).Seconds(); span > 0 {
 				s.Daemon.Avg = round(float64(m.daemonTokens-m.daemonBaseTok)/span, 1)
@@ -286,53 +289,40 @@ func (m *Meter) Samples() []Sample {
 	return append([]Sample(nil), m.samples...)
 }
 
-// Line renders a sample as one status line of at most width columns (0: no limit).
-func Line(s Sample, width int) string {
-	var parts []string
-	parts = append(parts, fmt.Sprintf("%6.1fs %-7s", s.T, s.Phase))
-	switch {
-	case s.Phase == "waiting":
-		parts = append(parts, "waiting for the first frame")
-	case s.Phase == "prefill" && s.Prefill != nil:
-		parts = append(parts, fmt.Sprintf("prompt %.0f/%.0f %3.0f%%", s.Prefill.Processed, s.Prefill.Total, s.Prefill.Pct),
-			fmt.Sprintf("pp %.1f t/s", s.Prefill.Tps))
-	default:
-		parts = append(parts, fmt.Sprintf("tok %d", s.Tokens),
-			fmt.Sprintf("now %5.1f", s.Inst),
-			fmt.Sprintf("2s %5.1f", s.Roll2),
-			fmt.Sprintf("avg %5.1f t/s", s.Avg))
-		if s.TTFT > 0 {
-			parts = append(parts, fmt.Sprintf("ttft %.2fs", s.TTFT))
+// Pairs is the sample as record fields (key, value, …) in a fixed order; a source that has nothing (no prefill yet, no
+// daemon poll, no /slots, no /proc) is left out.
+func Pairs(s Sample) []any {
+	p := []any{"t", s.T, "phase", s.Phase, "tok", s.Tokens, "now_tps", s.Inst, "roll2_tps", s.Roll2, "avg_tps", s.Avg}
+	if s.TTFT > 0 {
+		p = append(p, "ttft_s", s.TTFT)
+	}
+	p = append(p, "stalls", s.Stalls)
+	if pf := s.Prefill; pf != nil {
+		p = append(p, "pp_processed", pf.Processed, "pp_total", pf.Total, "pp_pct", pf.Pct, "pp_tps", pf.Tps)
+	}
+	if d := s.Daemon; d != nil {
+		p = append(p, "daemon_phase", d.Phase, "daemon_tok", d.Tokens)
+		if d.Rated {
+			p = append(p, "daemon_now_tps", d.Inst)
 		}
-		if s.Stalls > 0 {
-			parts = append(parts, fmt.Sprintf("stalls %d", s.Stalls))
+		if d.Avg > 0 {
+			p = append(p, "daemon_avg_tps", d.Avg)
 		}
 	}
-	if s.Daemon != nil && s.Phase != "waiting" {
-		parts = append(parts, fmt.Sprintf("daemon tok %d now %5.1f avg %5.1f", s.Daemon.Tokens, s.Daemon.Inst, s.Daemon.Avg))
+	if en := s.Engine; en != nil {
+		p = append(p, "engine_decoded", en.Decoded, "engine_now_tps", en.Inst)
 	}
-	if s.Engine != nil {
-		parts = append(parts, fmt.Sprintf("engine n_decoded %d now %5.1f", s.Engine.Decoded, s.Engine.Inst))
-	}
-	if p := s.Proc; p != nil {
-		proc := fmt.Sprintf("cpu %.0f%% %dthr cores %s", p.CPUPct, p.Busy, p.Cores)
-		if p.Cpuset != "" {
-			proc += " " + strings.TrimPrefix(p.Cpuset, "/")
+	if pr := s.Proc; pr != nil {
+		p = append(p, "cpu_pct", round(pr.CPUPct, 0), "busy_threads", pr.Busy, "cores", pr.Cores, "cpuset", pr.Cpuset, "oom", pr.Oom)
+		if pr.FreqMHz > 0 {
+			p = append(p, "mhz", pr.FreqMHz, "max_mhz", pr.MaxMHz)
 		}
-		if p.FreqMHz > 0 {
-			proc += fmt.Sprintf(" %.2fGHz", float64(p.FreqMHz)/1000)
+		if pr.TempC > 0 {
+			p = append(p, "temp_c", pr.TempC, "temp_zone", pr.TempZone)
 		}
-		if p.TempC > 0 {
-			proc += fmt.Sprintf(" %.0fC", p.TempC)
-		}
-		parts = append(parts, proc)
+		p = append(p, "top_thread", pr.TopThread)
 	}
-	line := strings.Join(parts, " | ")
-	if width > 0 && len([]rune(line)) > width {
-		r := []rune(line)
-		line = string(r[:width-1]) + "…"
-	}
-	return line
+	return p
 }
 
 // Dist is a distribution summary.
@@ -360,6 +350,22 @@ func Summarize(xs []float64) Dist {
 		return s[lo] + (s[hi]-s[lo])*(idx-float64(lo))
 	}
 	return Dist{N: len(s), Min: s[0], Max: s[len(s)-1], P50: q(0.5), P10: q(0.1), P90: q(0.9), Mean: sum / float64(len(s))}
+}
+
+// Pairs is the distribution as record fields: <name>_n, _min, _p10, _p50, _p90, _max, _mean (n, min, … for an empty
+// name).
+func (d Dist) Pairs(name string) []any {
+	k := func(s string) string {
+		if name == "" {
+			return s
+		}
+		return name + "_" + s
+	}
+	if d.N == 0 {
+		return []any{k("n"), 0}
+	}
+	return []any{k("n"), d.N, k("min"), round(d.Min, 2), k("p10"), round(d.P10, 2), k("p50"), round(d.P50, 2),
+		k("p90"), round(d.P90, 2), k("max"), round(d.Max, 2), k("mean"), round(d.Mean, 2)}
 }
 
 func (d Dist) String() string {
@@ -419,7 +425,7 @@ func (m *Meter) Report() Report {
 		full := k > 0 && i > 0 && m.samples[i-1].Phase == "gen" && s.Tokens > 0
 		if full {
 			client = append(client, s.Inst)
-			if s.Daemon != nil && s.Daemon.Phase == "gen" {
+			if s.Daemon != nil && s.Daemon.Phase == "gen" && s.Daemon.Rated {
 				daemon = append(daemon, s.Daemon.Inst)
 			}
 			if s.Engine != nil {
@@ -438,6 +444,8 @@ func (m *Meter) Report() Report {
 				r.MaxTempC = s.Proc.TempC
 			}
 		}
+	}
+	for _, s := range m.samples {
 		if s.Daemon != nil && s.Daemon.Avg > 0 {
 			r.DaemonAvg = s.Daemon.Avg
 		}

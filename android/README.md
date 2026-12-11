@@ -30,13 +30,14 @@ with an explicit spike list (Phase 0) before any real app code gets written. Not
 has been executed yet; this is the plan for a *new chat* to work through, spike by spike,
 phase by phase.
 
-## Debugging the installed app from a terminal
+## Debugging the installed app from the command line
 
-**[debug-cli/](debug-cli/README.md)** is `tdbg`, a binary that runs on the phone (`adb shell`) and
-drives the installed app through its own daemon, with the requests the app's UI sends. It covers
-models, load settings, settings, chat, engines, downloads and logs, with live tokens/s every 0.5 s,
-the engine's timings, the llama.cpp options the app used, and how Android schedules the app's
-threads.
+**[debug-cli/](debug-cli/README.md)** is `tdbg`, a non-interactive binary that runs on the phone
+(`adb shell`) and drives the installed app through its own daemon, with the requests the app's UI
+sends. It covers models, load settings, settings, chat, engines, downloads and logs, and writes
+one machine-readable record per line (logfmt, or JSON lines). Its records include live tokens/s
+every 0.5 s, the engine's timings, how the app loaded the model, and how Android schedules the
+app's threads.
 
 ## Why this exists / prior art
 

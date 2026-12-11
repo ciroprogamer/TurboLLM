@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,14 +17,21 @@ import (
 	"turbollm.dev/tdbg/internal/kv"
 )
 
-const helpBench = `tdbg bench <key> [k=v …] | bench --cancel | bench --save
+const helpBench = `tdbg bench <key> [k=v …] [--no-follow] | bench --cancel | bench --save
 
 The app's auto-tune (POST /api/v1/bench {modelKey, base}), as the model dialog's Auto-tune button
-starts it: base is the dialog's draft (the saved settings, your k=v on top). It sweeps load
-settings and reports each candidate's t/s; progress is followed live from status.bench.
+starts it: base is the dialog's draft (the saved settings, the k=v on top). It sweeps load
+settings and measures each candidate; progress is followed from status.bench.
 --save keeps the winner (POST /api/v1/bench/save), --cancel stops a run.
 The daemon runs it only on a spawned llama-server engine (llama-server-android), not on the in-app
-llama.cpp engine: use tdbg perf for that one.`
+llama.cpp engine: tdbg perf measures that one.
+
+records:
+  ok action=bench_start model=… base=…
+  bench t=… step=… best_tps=…                                       on every change
+  bench_candidate label=… outcome=… tps=… ttft_ms=… vram_mb=… params=…   one per finished candidate
+  bench_result tps=… prefill_tps=… ttft_ms=… vram_mb=… params=…
+  ok action=bench_cancel | ok action=bench_save`
 
 func runBench(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("bench", "bench <key> [k=v …] | --cancel | --save")
@@ -43,13 +50,13 @@ func runBench(ctx context.Context, e *Env, args []string) error {
 		if err := e.Client().Send(ctx, http.MethodPost, "/api/v1/bench/cancel", map[string]any{}, nil); err != nil {
 			return err
 		}
-		fmt.Fprintln(e.Out, "auto-tune cancelled")
+		e.ok("bench_cancel")
 		return nil
 	case *save:
 		if err := e.Client().Send(ctx, http.MethodPost, "/api/v1/bench/save", map[string]any{}, nil); err != nil {
 			return err
 		}
-		fmt.Fprintln(e.Out, "auto-tune result saved")
+		e.ok("bench_save")
 		return nil
 	}
 	if len(pos) < 1 {
@@ -77,7 +84,11 @@ func runBench(ctx context.Context, e *Env, args []string) error {
 	if err := e.Client().Send(ctx, http.MethodPost, "/api/v1/bench", body, nil); err != nil {
 		return err
 	}
-	fmt.Fprintln(e.Out, "auto-tune started")
+	var base any
+	if b := body["base"]; b != nil {
+		base = tail(mustJSON(b))
+	}
+	e.ok("bench_start", "model", key, "base", base)
 	if *noFollow {
 		return nil
 	}
@@ -88,46 +99,57 @@ func runBench(ctx context.Context, e *Env, args []string) error {
 		st, err := e.get(ctx, "/api/v1/status")
 		if err == nil {
 			b := obj(st["bench"])
-			if line := fmt.Sprintf("%6.1fs %s  best %s t/s", time.Since(t0).Seconds(), str(b, "step"), fmtNum(b, "bestTps")); str(b, "step") != "" && line[7:] != last {
-				fmt.Fprintln(e.Out, line)
-				last = line[7:]
+			if sig := str(b, "step") + "|" + str(b, "bestTps"); str(b, "step") != "" && sig != last {
+				e.rec("bench", "t", time.Since(t0), "step", str(b, "step"), "best_tps", numOrNil(b, "bestTps"))
+				last = sig
 			}
 			cands := list(b["candidates"])
 			for ; seen < len(cands); seen++ {
 				c := obj(cands[seen])
-				fmt.Fprintf(e.Out, "  candidate %-28s %s t/s  %s\n", str(c, "label"), fmtNum(c, "tps"), compact(mustJSON(c["params"]), 300))
+				e.rec("bench_candidate", "label", str(c, "label"), "outcome", str(c, "outcome"), "tps", numOrNil(c, "tps"), "ttft_ms", numOrNil(c, "ttftMs"),
+					"vram_mb", numOrNil(c, "vramMb"), "params", tail(mustJSON(c["params"])))
 			}
 			if done, _ := b["done"].(bool); done || (b != nil && b["running"] == false && time.Since(t0) > 3*time.Second) {
 				if er := str(b, "error"); er != "" {
 					return fmt.Errorf("auto-tune failed: %s", er)
 				}
 				if r := obj(b["result"]); r != nil {
-					fmt.Fprintf(e.Out, "winner: %s t/s (prefill %s t/s, ttft %sms): %s\n", fmtNum(r, "tps"), fmtNum(r, "prefillTps"), str(r, "ttftMs"), compact(mustJSON(r["params"]), 400))
-					fmt.Fprintln(e.Out, "tdbg bench --save keeps it, --cancel discards it")
+					e.rec("bench_result", "tps", numOrNil(r, "tps"), "prefill_tps", numOrNil(r, "prefillTps"), "ttft_ms", numOrNil(r, "ttftMs"),
+						"vram_mb", numOrNil(r, "vramMb"), "params", tail(mustJSON(r["params"])))
 				}
 				return nil
 			}
 		}
 		select {
 		case <-ctx.Done():
-			fmt.Fprintln(e.Err, "still running in the app: tdbg bench --cancel stops it")
+			e.warn("the auto-tune is still running in the app: tdbg bench --cancel stops it")
 			return ctx.Err()
 		case <-time.After(e.Interval):
 		}
 	}
 }
 
-const helpWatch = `tdbg watch [--threads N] [--no-proc]
+const helpWatch = `tdbg watch [--count N] [--threads N] [--no-proc]
 
-A dashboard redrawn every --interval (0.5 s by default): the engine and model, the live generation
-(phase, pct, the daemon's output-token count and its rate), the session's engine averages, the
-activity, and the app process: CPU, busy threads and the cores they ran on, cpuset and oom band,
-core clocks and the hottest thermal zone. It only reads, so leave it running in one shell while
-you use the app (or tdbg chat) in another. --json prints one sample per tick.`
+Samples every --interval (0.5 s by default) what the daemon and the kernel say, and writes the
+records below each time. It only reads, so it can run while the app is used, or while tdbg chat
+runs in another shell. --count stops after N samples.
+
+  watch t=… <the status fields: engine_state model_key gen_phase gen_pct gen_tok requests
+            avg_prompt_tps avg_gen_tps …> daemon_now_tps=… activity_items=… engine_generating=…
+  process t=… pid=… cpu_pct=… rss_mb=… threads=… cpuset=… oom_score_adj=… oom_band=…
+  thread t=… tid=… name=… cpu_pct=… core=… nice=… policy=…       the busiest (--threads)
+  clocks t=… cur_mhz=… max_mhz=…                                  per core, comma-separated by core
+                                                                  number (off = offline)
+  thermal t=… zone=… type=… temp_c=…                              the 4 hottest zones
+
+cpu_pct is over the last interval, 100 per busy core. A spawned engine (llama-server-android)
+is counted with the app: its threads are named engine:<name>.`
 
 func runWatch(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("watch", "watch")
-	nThreads := fs.Int("threads", 8, "threads to list")
+	count := fs.Int("count", 0, "stop after N samples (0 = until interrupted)")
+	nThreads := fs.Int("threads", 8, "threads per sample")
 	noProc := fs.Bool("no-proc", false, "skip /proc (Termux cannot read the app's)")
 	if _, err := parse(fs, args); err != nil {
 		return err
@@ -136,156 +158,137 @@ func runWatch(ctx context.Context, e *Env, args []string) error {
 		return err
 	}
 	ps := newProcSampler(ctx, e.App())
-	tty := isTTY(e.Out)
 	var prevTokens int
 	var prevAt time.Time
-	tick := time.NewTicker(e.Interval)
-	defer tick.Stop()
-	if tty {
-		fmt.Fprint(e.Out, "\x1b[?25l")
-		defer fmt.Fprint(e.Out, "\x1b[?25h\n")
-	}
-	for {
-		now := time.Now()
-		st, stErr := e.get(ctx, "/api/v1/status")
-		act, _ := e.get(ctx, "/api/v1/activity")
-		var info any
-		var d android.ProcDelta
-		var snap *android.ProcSnapshot
-		if !*noProc {
+	if !*noProc {
+		if st, err := e.get(ctx, "/api/v1/status"); err == nil {
 			if p, ok := num(st, "engine", "pid"); ok {
 				ps.EnginePid = int(p)
 			}
-			info, d, snap = ps.Sample(ctx)
 		}
-		lg := obj(st["liveGeneration"])
-		tokens := -1
-		rate := 0.0
-		if lg != nil {
-			if n, ok := num(lg, "outputTokens"); ok {
-				tokens = int(n)
-				if !prevAt.IsZero() && tokens >= prevTokens {
-					rate = float64(tokens-prevTokens) / now.Sub(prevAt).Seconds()
-				}
-				prevTokens, prevAt = tokens, now
-			}
-		} else {
-			prevAt = time.Time{}
-		}
-		if e.JSON {
-			json.NewEncoder(e.Out).Encode(map[string]any{
-				"t": now.Format(time.RFC3339Nano), "engine": st["engine"], "model": st["model"], "liveGeneration": lg,
-				"daemonTps": rate, "engineStats": st["engineStats"], "activity": act, "proc": info,
-			})
-		} else {
-			var b strings.Builder
-			if tty {
-				b.WriteString("\x1b[H\x1b[2J")
-			}
-			fmt.Fprintf(&b, "tdbg watch  %s  every %s  (Ctrl-C to quit)\n\n", now.Format("15:04:05.0"), e.Interval)
-			if stErr != nil {
-				fmt.Fprintf(&b, "status: %s\n", explain(e, stErr))
-			} else {
-				eng := obj(st["engine"])
-				fmt.Fprintf(&b, "engine   %s (%s) %s\n", str(eng, "name"), str(eng, "id"), strings.ToUpper(str(eng, "state")))
-				if m := obj(st["model"]); m != nil {
-					fmt.Fprintf(&b, "model    %s %s  ctx %s\n", str(m, "name"), str(m, "quant"), str(m, "ctx"))
-				} else {
-					b.WriteString("model    none\n")
-				}
-				if lg != nil {
-					fmt.Fprintf(&b, "LIVE     %s %s%%  output %d tok  daemon rate %.1f t/s\n", str(lg, "phase"), str(lg, "pct"), tokens, rate)
-				} else {
-					b.WriteString("live     idle\n")
-				}
-				if es := obj(st["engineStats"]); es != nil {
-					fmt.Fprintf(&b, "session  %s req  avg prompt %s t/s  avg gen %s t/s\n", str(es, "requests"), fmtNum(es, "avgPromptTps"), fmtNum(es, "avgGenTps"))
-				}
-			}
-			if act != nil {
-				fmt.Fprintf(&b, "activity %s\n", compact(mustJSON(act), 160))
-			}
-			if !*noProc {
-				b.WriteString("\n")
-				writeProc(&b, ps, d, snap, *nThreads)
-			}
-			io.WriteString(e.Out, b.String())
-		}
+		ps.Sample(ctx) // baseline: the first sample's CPU figures are over a full interval
+	}
+	tick := time.NewTicker(e.Interval)
+	defer tick.Stop()
+	for n := 0; *count == 0 || n < *count; n++ {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-tick.C:
 		}
+		now := time.Now()
+		t := clock(now)
+		st, stErr := e.get(ctx, "/api/v1/status")
+		if stErr != nil {
+			e.warn("status failed", append([]any{"t", t}, errorPairs(e, stErr)...)...)
+		} else {
+			var rate any
+			if lg := obj(st["liveGeneration"]); lg != nil {
+				if v, ok := num(lg, "outputTokens"); ok {
+					tokens := int(v)
+					if !prevAt.IsZero() && tokens >= prevTokens {
+						rate = float64(tokens-prevTokens) / now.Sub(prevAt).Seconds()
+					}
+					prevTokens, prevAt = tokens, now
+				}
+			} else {
+				prevAt = time.Time{}
+			}
+			pairs := append([]any{"t", t}, statusPairs(st)...)
+			pairs = append(pairs, "daemon_now_tps", rate)
+			if act, err := e.get(ctx, "/api/v1/activity"); err == nil {
+				gen, _ := act["engineGenerating"].(bool)
+				pairs = append(pairs, "activity_items", len(list(act["items"])), "engine_generating", gen)
+			}
+			e.rec("watch", pairs...)
+			if p, ok := num(st, "engine", "pid"); ok {
+				ps.EnginePid = int(p)
+			}
+		}
+		if !*noProc {
+			_, d, snap := ps.Sample(ctx)
+			emitProc(e, t, ps, d, snap, *nThreads, false)
+		}
 	}
+	return nil
 }
 
-// writeProc renders one /proc sample: the process, its busiest threads, the clocks and thermal.
-func writeProc(b *strings.Builder, ps *procSampler, d android.ProcDelta, snap *android.ProcSnapshot, n int) {
+// emitProc writes one /proc sample: the process, its busiest threads, the clocks and thermal.
+func emitProc(e *Env, t string, ps *procSampler, d android.ProcDelta, snap *android.ProcSnapshot, nThreads int, cgroups bool) {
 	if ps.Err != nil {
-		fmt.Fprintf(b, "process  %v\n", ps.Err)
+		e.warn("no process sample", "t", t, "error", ps.Err.Error())
 		return
 	}
 	if snap == nil {
-		b.WriteString("process  (first sample)\n")
 		return
 	}
-	fmt.Fprintf(b, "process  pid %d  CPU %.0f%%  RSS %.0f MiB  threads %d  cpuset %s  oom %s (%s)\n",
-		snap.Pid, d.CPUPct, float64(snap.RSSKB)/1024, snap.Threads, orDash(snap.Cpuset), snap.OomScoreAdj, android.OomLabel(snap.OomScoreAdj))
-	busy := d.Busy(1)
-	if len(busy) > 0 {
-		fmt.Fprintf(b, "%8s  %-16s %6s %4s %5s %s\n", "TID", "THREAD", "CPU%", "CORE", "NICE", "POLICY")
-		for i, t := range busy {
-			if i >= n {
-				fmt.Fprintf(b, "          … %d more\n", len(busy)-n)
-				break
-			}
-			fmt.Fprintf(b, "%8d  %-16s %6.1f %4d %5d %s\n", t.Tid, t.Name, t.CPUPct, t.Processor, t.Nice, android.PolicyName(t.Policy))
+	// No interval behind this snapshot (the first one, or the engine process changed): no CPU figures.
+	var cpu any
+	if d.Seconds > 0 {
+		cpu = d.CPUPct
+	}
+	pairs := []any{"t", t, "pid", snap.Pid, "cpu_pct", cpu, "rss_mb", float64(snap.RSSKB) / 1024, "threads", snap.Threads,
+		"cpuset", snap.Cpuset, "oom_score_adj", snap.OomScoreAdj, "oom_band", android.OomLabel(snap.OomScoreAdj)}
+	if ps.EnginePid > 0 && ps.EnginePid != snap.Pid {
+		pairs = append(pairs, "engine_pid", ps.EnginePid)
+	}
+	if cgroups {
+		pairs = append(pairs, "cgroups", snap.Cgroups)
+	}
+	e.rec("process", pairs...)
+	for i, th := range d.Busy(1) {
+		if i >= nThreads {
+			break
 		}
+		e.rec("thread", "t", t, "tid", th.Tid, "name", th.Name, "cpu_pct", th.CPUPct, "core", th.Processor, "nice", th.Nice,
+			"policy", android.PolicyName(th.Policy), "state", th.State)
 	}
 	freqs := android.ReadCPUFreqs()
 	known := false
+	var cur, max []string
 	for _, f := range freqs {
 		known = known || f.CurKHz > 0
+		if !f.Online {
+			cur, max = append(cur, "off"), append(max, "off")
+			continue
+		}
+		cur, max = append(cur, strconv.FormatInt(f.CurKHz/1000, 10)), append(max, strconv.FormatInt(f.MaxKHz/1000, 10))
 	}
 	if known {
-		b.WriteString("clocks   ")
-		for _, f := range freqs {
-			if !f.Online {
-				fmt.Fprintf(b, "%d:off ", f.CPU)
-				continue
-			}
-			fmt.Fprintf(b, "%d:%d/%d ", f.CPU, f.CurKHz/1000, f.MaxKHz/1000)
-		}
-		b.WriteString("MHz\n")
+		e.rec("clocks", "t", t, "cur_mhz", cur, "max_mhz", max)
 	}
-	if z := android.ReadThermal(); len(z) > 0 {
-		b.WriteString("thermal  ")
-		for i, t := range z {
-			if i >= 4 {
-				break
-			}
-			fmt.Fprintf(b, "%s %.1f°C  ", firstOf(t.Type, t.Name), float64(t.MilliC)/1000)
+	for i, z := range android.ReadThermal() {
+		if i >= 4 {
+			break
 		}
-		b.WriteString("\n")
+		e.rec("thermal", "t", t, "zone", z.Name, "type", z.Type, "temp_c", float64(z.MilliC)/1000)
 	}
 }
 
-const helpLogs = `tdbg logs engine|requests|daemon|llama [-f] [--tail N] [--model KEY]
+const helpLogs = `tdbg logs engine|requests|daemon|llama [-f] [--tail N] [--model KEY] [--bodies]
 
-  engine     the engine log, as the app's Monitor shows it (GET /api/v1/engine/logs, -f follows
+  engine     the engine log, as the app's Monitor shows it (GET /api/v1/engine/logs; -f follows
              /engine/logs/stream). It holds the [turbollm] lines with the exact llama-server
-             options the app loaded the model with
+             options the app loaded the model with.     engine_log line=…
   requests   the request log: every generation with its ttft, duration, prompt and generation
-             t/s (GET /api/v1/requests, -f follows /requests/stream)
-  daemon     the daemon's own log (files/daemon.log), via run-as: debug builds only
+             t/s (GET /api/v1/requests; -f follows /requests/stream), oldest first:
+             request id=… ts=… source=… harness=… model=… status=… error_code=… error_message=…
+                     ttft_ms=… duration_ms=… prompt_tokens=… completion_tokens=… prompt_tps=…
+                     gen_tps=… finish=… stream=… messages=… tools=… params=…
+             --bodies: request_body id=… which=request|response data=…, when the app captured
+             them (settings set requestLog.captureBodies=true)
+  daemon     the daemon's own log (files/daemon.log), via run-as: debug builds only.
+             daemon_log line=…
   llama      llama.cpp's native log of the in-app engine (cache/turbollm/llama-engine.log), via
-             run-as: debug builds only (tdbg logcat shows the same lines live on any build)`
+             run-as: debug builds only (tdbg logcat has the same lines on any build).
+             llama_log line=…`
 
 func runLogs(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("logs", "logs engine|requests|daemon|llama")
 	follow := fs.Bool("f", false, "follow")
-	tail := fs.Int("tail", 200, "lines to show first")
+	tailN := fs.Int("tail", 200, "lines (or requests) to show first")
 	model := fs.String("model", "", "the engine log of this loaded model (multi-model)")
+	bodies := fs.Bool("bodies", false, "the captured request and response bodies (requests)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -299,24 +302,23 @@ func runLogs(ctx context.Context, e *Env, args []string) error {
 		if err := e.needKey(); err != nil {
 			return err
 		}
-		q := url.Values{"tail": {strconv.Itoa(*tail)}}
+		q := url.Values{"tail": {strconv.Itoa(*tailN)}}
 		if *model != "" {
 			q.Set("model", *model)
 		}
 		var logs struct {
 			Lines []string `json:"lines"`
-			Slots []string `json:"slots"`
 		}
 		if err := e.Client().Get(ctx, "/api/v1/engine/logs?"+q.Encode(), &logs); err != nil {
 			return err
 		}
 		for _, l := range logs.Lines {
-			fmt.Fprintln(e.Out, l)
+			e.rec("engine_log", "line", tail(l))
 		}
 		if !*follow {
 			return nil
 		}
-		return streamEngineLog(ctx, e, *model, func(l string) { fmt.Fprintln(e.Out, l) })
+		return streamEngineLog(ctx, e, *model, func(l string) { e.rec("engine_log", "line", tail(l)) })
 	case "requests":
 		if err := e.needKey(); err != nil {
 			return err
@@ -324,11 +326,11 @@ func runLogs(ctx context.Context, e *Env, args []string) error {
 		var rl struct {
 			Entries []map[string]any `json:"entries"`
 		}
-		if err := e.Client().Get(ctx, "/api/v1/requests?limit="+strconv.Itoa(*tail), &rl); err != nil {
+		if err := e.Client().Get(ctx, "/api/v1/requests?limit="+strconv.Itoa(*tailN), &rl); err != nil {
 			return err
 		}
 		for _, en := range rl.Entries { // oldest first; limit keeps the newest
-			printRequest(e, en)
+			emitRequest(e, en, *bodies)
 		}
 		if !*follow {
 			return nil
@@ -339,7 +341,7 @@ func runLogs(ctx context.Context, e *Env, args []string) error {
 			}
 			var en map[string]any
 			if json.Unmarshal([]byte(m.Data), &en) == nil {
-				printRequest(e, en)
+				emitRequest(e, en, *bodies)
 			}
 		}, nil)
 	case "daemon", "llama":
@@ -347,43 +349,56 @@ func runLogs(ctx context.Context, e *Env, args []string) error {
 		if which == "llama" {
 			path = "cache/turbollm/llama-engine.log"
 		}
+		kind := which + "_log"
 		app := e.App()
-		if !*follow {
-			out, err := app.RunAs(ctx, "tail", "-n", strconv.Itoa(*tail), path)
-			if err != nil {
-				return err
-			}
-			_, err = io.WriteString(e.Out, out)
+		targs := []string{app.Package, "tail", "-n", strconv.Itoa(*tailN)}
+		if *follow {
+			targs = append(targs, "-f")
+		}
+		targs = append(targs, path)
+		cmd := exec.CommandContext(ctx, "run-as", targs...)
+		out, err := cmd.StdoutPipe()
+		if err != nil {
 			return err
 		}
-		cmd := exec.CommandContext(ctx, "run-as", app.Package, "tail", "-n", strconv.Itoa(*tail), "-f", path)
-		cmd.Stdout, cmd.Stderr = e.Out, e.Err
-		if err := cmd.Run(); err != nil && ctx.Err() == nil {
-			return fmt.Errorf("run-as %s tail -f %s: %w (release builds refuse run-as)", app.Package, path, err)
+		var errb strings.Builder
+		cmd.Stderr = &errb
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("run-as: %w (run-as exists on Android only)", err)
+		}
+		readLines(out, func(l string) { e.rec(kind, "line", tail(l)) })
+		if err := cmd.Wait(); err != nil && ctx.Err() == nil {
+			return fmt.Errorf("run-as %s tail %s: %v: %s (release builds refuse run-as)", app.Package, path, err, strings.TrimSpace(errb.String()))
 		}
 		return nil
 	}
 	return usagef("logs: unknown log %q (engine, requests, daemon, llama)", which)
 }
 
-func printRequest(e *Env, en map[string]any) {
-	if e.JSON {
-		json.NewEncoder(e.Out).Encode(en)
-		return
-	}
-	ts := ""
+// emitRequest writes one request log entry (RequestLogEntry, observability/request-log.ts).
+func emitRequest(e *Env, en map[string]any, bodies bool) {
+	var ts any
 	if t, ok := num(en, "ts"); ok {
-		ts = time.UnixMilli(int64(t)).Format("15:04:05.000")
+		ts = clock(time.UnixMilli(int64(t)))
 	}
-	status := orDash(str(en, "status"))
-	if er := obj(en["error"]); er != nil {
-		status += " " + str(er, "code")
+	var params any
+	if p := obj(en["params"]); len(p) > 0 {
+		params = p
 	}
-	fmt.Fprintf(e.Out, "%s %-9s %-6s %-28s ttft %6sms  dur %7sms  prompt %5s tok %6s t/s  gen %5s tok %6s t/s  %s\n",
-		ts, str(en, "source"), status, orDash(str(en, "modelKey")),
-		orDash(str(en, "timings", "ttftMs")), orDash(str(en, "timings", "durationMs")),
-		str(en, "tokens", "prompt"), fmtNum(obj(en["tokens"]), "promptTps"), str(en, "tokens", "completion"), fmtNum(obj(en["tokens"]), "genTps"),
-		str(en, "finishReason"))
+	stream, _ := en["stream"].(bool)
+	e.rec("request", "id", str(en, "id"), "ts", ts, "source", str(en, "source"), "harness", str(en, "harness"), "model", str(en, "modelKey"),
+		"remote", str(en, "remote"), "status", numOrNil(en, "status"), "error_code", str(en, "error", "code"), "error_message", str(en, "error", "message"),
+		"ttft_ms", numOrNil(en, "timings", "ttftMs"), "duration_ms", numOrNil(en, "timings", "durationMs"),
+		"prompt_tokens", numOrNil(en, "tokens", "prompt"), "completion_tokens", numOrNil(en, "tokens", "completion"),
+		"prompt_tps", numOrNil(en, "tokens", "promptTps"), "gen_tps", numOrNil(en, "tokens", "genTps"), "finish", str(en, "finishReason"),
+		"stream", stream, "messages", numOrNil(en, "counts", "messages"), "tools", numOrNil(en, "counts", "tools"), "params", params)
+	if b := obj(en["bodies"]); bodies && b != nil {
+		for _, which := range []string{"request", "response"} {
+			if s, ok := b[which].(string); ok && s != "" {
+				e.rec("request_body", "id", str(en, "id"), "which", which, "data", payload([]byte(s)))
+			}
+		}
+	}
 }
 
 // streamEngineLog follows /api/v1/engine/logs/stream, as the app's Monitor does (each line event is {line}).
@@ -407,10 +422,15 @@ func streamEngineLog(ctx context.Context, e *Env, model string, f func(string)) 
 
 const helpLogcat = `tdbg logcat [--all] [--dump] [--tags T1,T2]
 
-The app process's logcat (logcat --pid=<app pid>), by default only the app's own tags:
-TurboLLM (the app), TurboLLMSdk (the in-app SDK server and engines), turbollm-llama (llama.cpp
-and ggml's native output from the in-app engine: model load, backends, KV cache, timings).
---all shows every tag of the process, --dump prints the buffer and exits.`
+The app process's logcat (logcat -v threadtime --pid=<app pid>), by default only the app's own
+tags: TurboLLM (the app), TurboLLMSdk (the in-app SDK server and engines), turbollm-llama
+(llama.cpp and ggml's native output from the in-app engine: model load, backends, KV cache,
+timings). --all: every tag of the process. --dump: the buffer, then exit; otherwise it follows.
+
+  logcat date=… time=… pid=… tid=… level=V|D|I|W|E|F tag=… msg=…
+  logcat line=…        a line that is not a log entry (buffer markers)`
+
+var reLogcat = regexp.MustCompile(`^(\d\d-\d\d)\s+(\d\d:\d\d:\d\d\.\d+)\s+(\d+)\s+(\d+)\s+([VDIWEFS])\s+(.*?)\s*: (.*)$`)
 
 func runLogcat(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("logcat", "logcat [--all] [--dump]")
@@ -437,24 +457,43 @@ func runLogcat(ctx context.Context, e *Env, args []string) error {
 		}
 	}
 	cmd := exec.CommandContext(ctx, "logcat", largs...)
-	cmd.Stdout, cmd.Stderr = e.Out, e.Err
-	if err := cmd.Run(); err != nil && ctx.Err() == nil {
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var errb strings.Builder
+	cmd.Stderr = &errb
+	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("logcat: %w", err)
+	}
+	readLines(out, func(l string) {
+		if m := reLogcat.FindStringSubmatch(l); m != nil {
+			pid, _ := strconv.Atoi(m[3])
+			tid, _ := strconv.Atoi(m[4])
+			e.rec("logcat", "date", m[1], "time", m[2], "pid", pid, "tid", tid, "level", m[5], "tag", m[6], "msg", str0(m[7]))
+			return
+		}
+		if strings.TrimSpace(l) != "" {
+			e.rec("logcat", "line", tail(l))
+		}
+	})
+	if err := cmd.Wait(); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("logcat: %v: %s", err, strings.TrimSpace(errb.String()))
 	}
 	return nil
 }
 
-const helpProc = `tdbg proc [--watch] [--threads N]
+const helpProc = `tdbg proc [--watch] [--count N] [--threads N]
 
-The app process as the kernel schedules it, from /proc and /sys (read-only): CPU use, every busy
-thread with the core it last ran on, its nice and policy, the process's cpuset (top-app when on
-screen) and oom band, every core's clock against its max, and the thermal zones. --watch redraws
-every --interval; the CPU figures are over the last interval (100% = one full core).`
+The app process as the kernel schedules it, from /proc and /sys (read-only), over one interval:
+the same process, thread, clocks and thermal records as tdbg watch (the process record adds
+cgroups=…), without the daemon's. --watch repeats every --interval; --count stops after N.`
 
 func runProc(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("proc", "proc [--watch]")
-	watch := fs.Bool("watch", false, "redraw every --interval")
-	nThreads := fs.Int("threads", 24, "threads to list")
+	watch := fs.Bool("watch", false, "repeat every --interval")
+	count := fs.Int("count", 0, "stop after N samples (--watch)")
+	nThreads := fs.Int("threads", 24, "threads per sample")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -469,42 +508,23 @@ func runProc(ctx context.Context, e *Env, args []string) error {
 	if _, _, snap := ps.Sample(ctx); snap == nil && ps.Err != nil {
 		return ps.Err
 	}
-	tty := isTTY(e.Out)
-	for {
+	n := 1
+	if *watch {
+		n = *count
+	}
+	for i := 0; n == 0 || i < n; i++ {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-time.After(e.Interval):
 		}
-		info, d, snap := ps.Sample(ctx)
-		if e.JSON {
-			json.NewEncoder(e.Out).Encode(map[string]any{"t": time.Now().Format(time.RFC3339Nano), "summary": info, "threads": d.Threads,
-				"cpuset": snapField(snap, func(s *android.ProcSnapshot) any { return s.Cpuset }), "freqs": android.ReadCPUFreqs(), "thermal": android.ReadThermal()})
-		} else {
-			var b strings.Builder
-			if *watch && tty {
-				b.WriteString("\x1b[H\x1b[2J")
-			}
-			writeProc(&b, ps, d, snap, *nThreads)
-			if snap != nil && len(snap.Cgroups) > 0 {
-				fmt.Fprintf(&b, "cgroups  %s\n", strings.Join(snap.Cgroups, "  "))
-			}
-			io.WriteString(e.Out, b.String())
-		}
-		if !*watch {
-			return nil
-		}
+		_, d, snap := ps.Sample(ctx)
+		emitProc(e, clock(time.Now()), ps, d, snap, *nThreads, true)
 	}
+	return nil
 }
 
-func snapField(s *android.ProcSnapshot, f func(*android.ProcSnapshot) any) any {
-	if s == nil {
-		return nil
-	}
-	return f(s)
-}
-
-const helpEngineDirect = `tdbg engine-direct props|slots|metrics|health|get <path> [--sdk-url U --sdk-token T]
+const helpEngineDirect = `tdbg engine-direct props|slots|metrics|health|get <path> [--watch] [--count N] [--sdk-url U --sdk-token T]
 
 Read-only GETs to the in-app SDK server, i.e. llama-server's engine inside the app process, to
 see what the daemon cannot show: /props (the loaded model's settings as the engine applied them:
@@ -512,15 +532,23 @@ n_ctx, threads, batch, samplers), /slots (each slot's n_decoded, n_ctx, sampling
 /metrics (Prometheus counters, when the model was loaded with extraArgs+=--metrics).
 It never sends anything that generates or changes state: those go through the daemon.
 
+  engine_response path=… status=… content_type=… ms=… body=<JSON, or the text quoted>
+  metric name=… labels=… value=…            metrics: one per sample line (after a body-less
+                                            engine_response)
+  slots t=… n_decoded=… processing=…        slots --watch: one per interval
+The exit status is 1 when the status is 400 or more.
+
 The server's address and token are read from the "sdk-server <url> <token>" line a debug build
-logs once per process (logcat -s TurboLLMSdk); a release build does not log them. --watch repeats
-every --interval (slots: n_decoded per tick).`
+logs once per process (logcat -s TurboLLMSdk); a release build does not log them.`
+
+var reMetric = regexp.MustCompile(`^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)`)
 
 func runEngineDirect(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("engine-direct", "engine-direct props|slots|metrics|health|get <path>")
 	sdkURL := fs.String("sdk-url", "", "the SDK server's URL (default: from logcat)")
 	sdkToken := fs.String("sdk-token", "", "its token (default: from logcat)")
 	watch := fs.Bool("watch", false, "repeat every --interval")
+	count := fs.Int("count", 0, "stop after N requests (--watch)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -549,35 +577,58 @@ func runEngineDirect(ctx context.Context, e *Env, args []string) error {
 			return err
 		}
 	}
-	if e.Verbose {
-		fmt.Fprintf(e.Err, "sdk server %s\n", srv.URL)
+	n := 1
+	if *watch {
+		n = *count
 	}
-	for {
+	failed := false
+	for i := 0; n == 0 || i < n; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(e.Interval):
+			}
+		}
+		start := time.Now()
 		code, raw, ctype, err := sdkGet(ctx, srv, path, 10*time.Second)
 		if err != nil {
 			return fmt.Errorf("GET %s%s: %w (the app restarted? the address changes per process: tdbg logcat --dump --tags TurboLLMSdk)", srv.URL, path, err)
 		}
-		if code >= 400 {
-			fmt.Fprintf(e.Err, "HTTP %d\n", code)
-		}
-		if *watch && pos[0] == "slots" && !e.JSON {
-			n, ok := slotsDecoded(raw)
-			fmt.Fprintf(e.Out, "%s n_decoded %d (processing %v)\n", time.Now().Format("15:04:05.000"), n, ok)
-		} else if strings.Contains(ctype, "json") {
-			e.printRaw(raw)
-		} else {
-			e.Out.Write(raw)
-		}
-		if !*watch {
-			if code >= 400 {
-				return fmt.Errorf("HTTP %d", code)
+		failed = failed || code >= 400
+		switch {
+		case *watch && pos[0] == "slots" && code < 400:
+			nd, ok := slotsDecoded(raw)
+			var v any
+			if ok {
+				v = nd
 			}
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(e.Interval):
+			e.rec("slots", "t", clock(time.Now()), "n_decoded", v, "processing", ok)
+		case pos[0] == "metrics" && code < 400:
+			var t any
+			if *watch {
+				t = clock(time.Now())
+			}
+			e.rec("engine_response", "t", t, "path", path, "status", code, "content_type", ctype, "ms", time.Since(start).Milliseconds())
+			for _, l := range strings.Split(string(raw), "\n") {
+				if m := reMetric.FindStringSubmatch(l); m != nil && !strings.HasPrefix(l, "#") {
+					var val any = m[3]
+					if f, err := strconv.ParseFloat(m[3], 64); err == nil {
+						val = f
+					}
+					e.rec("metric", "t", t, "name", m[1], "labels", m[2], "value", val)
+				}
+			}
+		default:
+			var t any
+			if *watch {
+				t = clock(time.Now())
+			}
+			e.rec("engine_response", "t", t, "path", path, "status", code, "content_type", ctype, "ms", time.Since(start).Milliseconds(), "body", payload(raw))
 		}
 	}
+	if failed {
+		return exitError(1)
+	}
+	return nil
 }

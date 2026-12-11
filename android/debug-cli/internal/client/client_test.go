@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,7 +67,8 @@ func TestDoHeadersAndErrors(t *testing.T) {
 	defer srv.Close()
 	var trace bytes.Buffer
 	c := New(srv.URL, "tllm-secretsecretsecret", "test")
-	c.TraceBodies, c.Trace = true, &trace
+	c.TraceBodies = true
+	c.Trace = func(kind string, pairs ...any) { fmt.Fprintf(&trace, "%s %s\n", kind, pairs) }
 
 	var out struct{ OK bool }
 	if err := c.Send(context.Background(), http.MethodPost, "/api/v1/x", map[string]any{"b": 1}, &out); err != nil || !out.OK {
@@ -86,6 +88,9 @@ func TestDoHeadersAndErrors(t *testing.T) {
 	}
 	if strings.Contains(trace.String(), "secretsecret") {
 		t.Errorf("trace leaks the key:\n%s", trace.String())
+	}
+	if !strings.Contains(trace.String(), "http_request") || !strings.Contains(trace.String(), "X-Turbollm-Auth") {
+		t.Errorf("trace has no request record with headers:\n%s", trace.String())
 	}
 
 	err := c.Send(context.Background(), http.MethodPost, "/fail", map[string]any{}, nil)

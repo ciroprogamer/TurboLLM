@@ -18,7 +18,9 @@ type procSampler struct {
 	app  android.App
 	pid  int
 	prev *android.ProcSnapshot
-	Err  error
+	// prevEngine is the EnginePid the previous snapshot merged.
+	prevEngine int
+	Err        error
 	// EnginePid is a spawned engine's process (llama-server-android runs as the app's child; the in-app engine runs in
 	// the app's own process): its threads are counted with the app's.
 	EnginePid int
@@ -57,7 +59,11 @@ func (p *procSampler) Sample(ctx context.Context) (meter.ProcInfo, android.ProcD
 	}
 	p.Err = nil
 	prev := p.prev
-	p.prev = cur
+	if p.prevEngine != p.EnginePid {
+		// A different engine process than the previous snapshot's: its threads would count from zero.
+		prev = nil
+	}
+	p.prev, p.prevEngine = cur, p.EnginePid
 	if prev == nil {
 		return meter.ProcInfo{}, android.ProcDelta{}, cur
 	}

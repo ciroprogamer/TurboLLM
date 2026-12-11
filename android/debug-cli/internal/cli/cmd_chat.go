@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,13 +8,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,19 +28,25 @@ import (
 	"turbollm.dev/tdbg/internal/meter"
 )
 
-const helpChat = `tdbg chat [prompt] [flags]
+const helpChat = `tdbg chat <prompt|-> [flags]
 
-Sends a message through the app's own chat pipeline (POST /api/v1/conversations, then
-POST /api/v1/conversations/:id/messages, followed exactly as the app's UI follows it) and shows
-a live meter every --interval (0.5 s) while the reply streams, then the final report.
+One chat turn through the app's own chat pipeline: POST /api/v1/conversations (a new chat, as the
+app creates one on Android: the Blank agent, no system prompt, no tools, the loaded model), then
+POST /api/v1/conversations/:id/messages, followed exactly as the app's UI follows it. The prompt is
+the arguments, or stdin with "-". Nothing is read from stdin otherwise.
 
-With no prompt and a terminal on stdin: an interactive chat (/help inside). With no prompt and
-piped stdin: the whole input is the prompt.
+Records, in order:
+  load, profile, engine_option   how the loaded model was loaded (before the turn)
+  turn                           the turn started (conv, mode)
+  sample                         every --interval (0.5 s): live t/s from every source, prefill,
+                                 the app process (see the README for every field)
+  tool_call, notice, compaction, reconnect, stop    as they happen
+  frame                          every SSE frame, with --events
+  reasoning, reply               the text, Go-quoted, once the turn ended
+  result, timings, client, daemon, engine_slots, process    the report
 
-What it sends is what the app sends for a new chat on Android: the Blank agent (the app's default
-on Android), no system prompt, no tools, the loaded model. Settings you changed in the app's UI that
-live in the WebView (a default agent, a default thinking budget or reasoning effort) are not visible
-here: set them with the flags, or create the chat in the app and use --conv.
+Settings chosen in the app's UI (a default agent, thinking budget, reasoning effort) live in its
+WebView and are not visible here: pass them as flags, or create the chat in the app and use --conv.
 
 conversation:
   --conv ID              send into an existing chat (one made in the app included)
@@ -53,27 +59,28 @@ turn:
   --reasoning LEVEL      reasoning effort: off|low|medium|high|xhigh (models that have the control)
   --image FILE           attach an image (repeatable)
   --file FILE            attach a text file (repeatable), as the composer's paperclip does
+  --prompt-file FILE     the prompt from a file
   --regenerate           regenerate the chat's last reply instead of sending (needs --conv)
-display:
-  --meter MODE           auto|bar|line|json|off   (bar: a status line pinned under the text)
-  --no-text              meter only, no reply text
-  --hide-reasoning       do not print reasoning text
-  --events               print every SSE frame (raw) instead of the text
-  --log FILE             write every meter sample as JSON lines (for later comparison)
+  --stop-after D         stop the reply after D (POST /api/v1/chat/stop, the app's Stop button)
+output:
+  --no-meter             no sample records
+  --no-text              no reasoning/reply records
+  --events               a frame record for every SSE frame as it arrives
+  --log FILE             also append the sample records to FILE (JSON lines)
 measurement:
   --no-poll              do not poll /api/v1/status for the daemon's token count
   --engine-slots         also poll the in-app llama-server's /slots (debug builds; see engine-direct)
-  --no-context           skip reading the load profile and llama-server options for the report
+  --no-context           no load/profile/engine_option records
   --no-proc              do not sample /proc
 
-Ctrl-C stops the reply (POST /api/v1/chat/stop, like the app's Stop); a second Ctrl-C quits.`
+SIGINT or SIGTERM stops the reply (as --stop-after does) and the report follows; a second one exits.`
 
 const helpPerf = `tdbg perf [prompt] [-n N] [flags]
 
 Runs the same turn N times through the app's chat pipeline and summarizes the speeds the engine
-reported (prompt t/s, generation t/s, TTFT) and the ones measured live, run by run. Each run is a
-new chat (no prompt cache carried over) unless --same-conv; between runs it waits until the
-daemon is idle (a new chat's auto-title runs on the model after its first reply).
+reported (prompt t/s, generation t/s, TTFT) and the ones measured live. Each run is a new chat
+unless --same-conv; between runs it waits until the daemon is idle (a new chat's auto-title runs
+on the model after its first reply).
 
 The app's own benchmark (tdbg bench) refuses the in-app engine; this is the in-app path's.
 
@@ -81,11 +88,18 @@ The app's own benchmark (tdbg bench) refuses the in-app engine; this is the in-a
   --warmup N      runs before the measured ones, not counted (default 1)
   --same-conv     every run in one chat (measures the prompt cache too)
   --vary          start each prompt with its run number: a new chat with an identical prompt can still be
-                  served from llama-server's prompt cache (the report's "cached" count shows it)
+                  served from llama-server's prompt cache (the timings record's cached_tokens shows it)
   --keep          keep the chats (default: delete them afterwards)
   --cooldown D    pause between runs, after the daemon is idle (default 1s)
-  --csv FILE      write one row per run
-  plus chat's conversation, turn and measurement flags; the default prompt asks for ~300 tokens.`
+  --csv FILE      also write one row per run
+  --runs-only     only the perf_run and perf_summary records (no per-turn records)
+  plus chat's conversation, turn and measurement flags; the default prompt asks for ~300 tokens.
+
+Every per-turn record (tdbg help chat) carries run=N (run=w1 for a warm-up). Then:
+  perf_run run=… state=… conv=… ttft_ms=… prompt_tps=… gen_tps=… prompt_tokens=… cached_tokens=…
+           gen_tokens=… client_tps=… daemon_tps=… cpu_pct_p50=… cores=… cpuset=… max_temp_c=…
+  perf_summary metric=gen_tps|prompt_tps|ttft_ms|client_tps|daemon_tps n=… min=… p10=… p50=…
+               p90=… max=… mean=…          over the runs that ended done`
 
 type chatOpts struct {
 	conv             string
@@ -95,10 +109,11 @@ type chatOpts struct {
 	reasoning        string
 	images           []string
 	files            []string
+	promptFile       string
 	regenerate       bool
-	meterMode        string
+	stopAfter        time.Duration
+	noMeter          bool
 	noText           bool
-	hideReasoning    bool
 	events           bool
 	logPath          string
 	noPoll           bool
@@ -146,17 +161,18 @@ func chatFlags(fsName string, e *Env, usageLine string) (*flag.FlagSet, *chatOpt
 	fs.StringVar(&o.reasoning, "reasoning", "", "reasoning effort: off|low|medium|high|xhigh")
 	fs.Var(&images, "image", "attach an image file (repeatable)")
 	fs.Var(&files, "file", "attach a text file (repeatable)")
+	fs.StringVar(&o.promptFile, "prompt-file", "", "read the prompt from this file")
 	fs.BoolVar(&o.regenerate, "regenerate", false, "regenerate the last reply (with --conv)")
-	fs.StringVar(&o.meterMode, "meter", "auto", "auto|bar|line|json|off")
-	fs.BoolVar(&o.noText, "no-text", false, "do not print the reply text")
-	fs.BoolVar(&o.hideReasoning, "hide-reasoning", false, "do not print reasoning text")
-	fs.BoolVar(&o.events, "events", false, "print every SSE frame")
-	fs.StringVar(&o.logPath, "log", "", "write meter samples as JSON lines to this file")
+	fs.DurationVar(&o.stopAfter, "stop-after", 0, "stop the reply after this long (0 = never)")
+	fs.BoolVar(&o.noMeter, "no-meter", false, "no sample records")
+	fs.BoolVar(&o.noText, "no-text", false, "no reasoning/reply records")
+	fs.BoolVar(&o.events, "events", false, "a frame record for every SSE frame")
+	fs.StringVar(&o.logPath, "log", "", "append the sample records to this file (JSON lines)")
 	fs.BoolVar(&o.noPoll, "no-poll", false, "do not poll /api/v1/status during the reply")
 	fs.BoolVar(&o.engineSlots, "engine-slots", false, "poll the in-app llama-server's /slots too (debug builds)")
 	fs.StringVar(&o.sdkURL, "sdk-url", os.Getenv("TDBG_SDK_URL"), "in-app SDK server URL (default: from logcat)")
 	fs.StringVar(&o.sdkToken, "sdk-token", os.Getenv("TDBG_SDK_TOKEN"), "in-app SDK server token (default: from logcat)")
-	fs.BoolVar(&o.noContext, "no-context", false, "do not read the load profile / llama-server options")
+	fs.BoolVar(&o.noContext, "no-context", false, "no load/profile/engine_option records")
 	fs.BoolVar(&o.noProc, "no-proc", false, "do not sample /proc")
 	fs.BoolVar(&o.noPreserveThink, "no-preserve-thinking", false, "a new chat that does not resend past reasoning")
 	finish := func() {
@@ -178,102 +194,106 @@ type chatSession struct {
 	convID   string
 	modelKey string
 	sdk      *android.SDKServer
-	ctxInfo  *loadContext
 	created  []string
 	// enginePid is a spawned engine's process, sampled with the app's.
-	enginePid int
+	enginePid  int
+	procWarned bool
+	// base fields every record of a turn starts with (perf's run=N).
+	base []any
 }
 
-// loadContext is what the report says about how the model was loaded.
-type loadContext struct {
-	EngineID   string
-	EngineName string
-	EngineKind string
-	ModelKey   string
-	ModelName  string
-	Quant      string
-	Ctx        float64
-	Profile    map[string]any
-	Options    []string
-	PID        int
-	Version    string
+func (s *chatSession) rec(kind string, pairs ...any) {
+	s.e.rec(kind, append(append([]any(nil), s.base...), pairs...)...)
 }
 
-func (e *Env) readLoadContext(ctx context.Context) *loadContext {
-	lc := &loadContext{}
+// emitLoadContext writes how the loaded model was loaded: the load record, the resolved profile (flattened, the
+// k=v syntax load/profile take), and the engine log's [turbollm] lines (the llama-server options the app passed).
+func (e *Env) emitLoadContext(ctx context.Context) {
 	st, err := e.get(ctx, "/api/v1/status")
 	if err != nil {
-		return nil
+		return
 	}
-	lc.EngineID = str(st, "engine", "id")
-	lc.EngineName = str(st, "engine", "name")
-	lc.EngineKind = str(st, "engine", "kind")
-	lc.ModelKey = str(st, "model", "key")
-	lc.ModelName = str(st, "model", "name")
-	lc.Quant = str(st, "model", "quant")
-	lc.Ctx, _ = num(st, "model", "ctx")
-	lc.Version = str(st, "version")
-	if lc.ModelKey != "" {
-		path := "/api/v1/models/" + url.PathEscape(lc.ModelKey)
-		if lc.EngineID != "" {
-			path += "?engine=" + url.QueryEscape(lc.EngineID)
-		}
-		if d, err := e.get(ctx, path); err == nil {
-			lc.Profile = obj(d["profile"])
+	engineID := str(st, "engine", "id")
+	modelKey := str(st, "model", "key")
+	e.rec("load", "engine_id", engineID, "engine_name", str(st, "engine", "name"), "engine_kind", str(st, "engine", "kind"),
+		"engine_pid", numOrNil(st, "engine", "pid"), "model_key", modelKey, "model_name", str(st, "model", "name"),
+		"quant", str(st, "model", "quant"), "ctx", numOrNil(st, "model", "ctx"), "app_pid", nonZero(e.App().Pid(ctx)),
+		"daemon_version", str(st, "version"))
+	if modelKey != "" {
+		if d, err := modelDetail(ctx, e, modelKey, engineID); err == nil {
+			if p := obj(d["profile"]); p != nil {
+				e.rec("profile", flatten("", p)...)
+			}
 		}
 	}
 	var logs struct {
 		Lines []string `json:"lines"`
 	}
-	if err := e.Client().Get(ctx, "/api/v1/engine/logs?tail=400", &logs); err == nil {
-		for _, l := range logs.Lines {
-			if strings.Contains(l, "[turbollm]") {
-				lc.Options = append(lc.Options, l)
-			}
-		}
-		if len(lc.Options) > 12 {
-			lc.Options = lc.Options[len(lc.Options)-12:]
+	if err := e.Client().Get(ctx, "/api/v1/engine/logs?tail=1000", &logs); err == nil {
+		for _, l := range engineOptionLines(logs.Lines) {
+			e.rec("engine_option", "line", tail(l))
 		}
 	}
-	lc.PID = e.App().Pid(ctx)
-	return lc
 }
 
-func (lc *loadContext) print(w io.Writer) {
-	if lc == nil {
-		return
+// engineOptionMarks pick the engine log's lines that say how the model was loaded: the app's own [turbollm] lines
+// (the llama-server options it passed), and llama.cpp's report of what it applied (threads, devices, context, KV
+// cache, batch, flash attention, offload).
+var engineOptionMarks = []string{"[turbollm]", "system_info:", "device_info", "  - CPU", "  - GPU", "llama_context:", "llama_kv_cache",
+	"load_tensors:", "new slot, n_ctx", "n_ctx_seq", "flash_attn", "n_batch", "n_ubatch", "offloaded", "repack", "using device"}
+
+// engineOptionLines is the last load's option lines: from the last "[turbollm] starting engine" on, at most 40.
+func engineOptionLines(lines []string) []string {
+	from := 0
+	for i, l := range lines {
+		if strings.Contains(l, "[turbollm] starting engine") {
+			from = i
+		}
 	}
-	fmt.Fprintf(w, "load: engine %s (%s, %s), model %s", lc.EngineName, lc.EngineID, lc.EngineKind, lc.ModelName)
-	if lc.Quant != "" {
-		fmt.Fprintf(w, " %s", lc.Quant)
-	}
-	if lc.Ctx > 0 {
-		fmt.Fprintf(w, ", ctx %.0f", lc.Ctx)
-	}
-	fmt.Fprintf(w, ", app pid %d, daemon %s\n", lc.PID, lc.Version)
-	if p := lc.Profile; p != nil {
-		keys := []string{"ctx", "threads", "threadsBatch", "batchSize", "uBatchSize", "parallel", "flashAttn", "kvTypeK", "kvTypeV",
-			"ngl", "speculative", "draftModelPath", "draftMax", "noMmap", "extraArgs", "loadMode"}
-		var parts []string
-		for _, k := range keys {
-			if v, ok := p[k]; ok && v != nil {
-				raw, _ := json.Marshal(v)
-				parts = append(parts, k+"="+string(raw))
+	var out []string
+	for _, l := range lines[from:] {
+		for _, mk := range engineOptionMarks {
+			if strings.Contains(l, mk) {
+				out = append(out, strings.TrimSpace(l))
+				break
 			}
 		}
-		fmt.Fprintf(w, "  profile: %s\n", strings.Join(parts, " "))
-		if g, ok := p["inAppLlama"]; ok && g != nil {
-			raw, _ := json.Marshal(g)
-			fmt.Fprintf(w, "  inAppLlama: %s\n", raw)
-		}
 	}
-	for _, l := range lc.Options {
-		fmt.Fprintf(w, "  %s\n", strings.TrimSpace(l))
+	if len(out) > 40 {
+		out = out[:40]
 	}
+	return out
+}
+
+func numOrNil(m map[string]any, keys ...string) any {
+	if v, ok := num(m, keys...); ok {
+		return v
+	}
+	return nil
+}
+
+func nonZero(n int) any {
+	if n == 0 {
+		return nil
+	}
+	return n
+}
+
+// readPrompt is the prompt: the arguments, stdin for "-", or --prompt-file.
+func readPrompt(pos []string, o *chatOpts) (string, error) {
+	switch {
+	case o.promptFile != "":
+		raw, err := os.ReadFile(o.promptFile)
+		return strings.TrimRight(string(raw), "\n"), err
+	case len(pos) == 1 && pos[0] == "-":
+		raw, err := io.ReadAll(os.Stdin)
+		return strings.TrimRight(string(raw), "\n"), err
+	}
+	return strings.Join(pos, " "), nil
 }
 
 func runChat(ctx context.Context, e *Env, args []string) error {
-	fs, o, finish := chatFlags("chat", e, "chat [prompt] [flags]")
+	fs, o, finish := chatFlags("chat", e, "chat <prompt|-> [flags]")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -282,39 +302,31 @@ func runChat(ctx context.Context, e *Env, args []string) error {
 	if err := e.needKey(); err != nil {
 		return err
 	}
-	prompt := strings.Join(pos, " ")
-	interactive := prompt == "" && !o.regenerate && isTTY(os.Stdin)
-	if prompt == "" && !o.regenerate && !interactive {
-		raw, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return err
-		}
-		prompt = strings.TrimRight(string(raw), "\n")
-		if prompt == "" {
-			return usagef("no prompt (pass one, pipe one in, or run on a terminal for an interactive chat)")
-		}
+	prompt, err := readPrompt(pos, o)
+	if err != nil {
+		return err
 	}
 	if o.regenerate && o.conv == "" {
 		return usagef("--regenerate needs --conv")
+	}
+	if prompt == "" && !o.regenerate {
+		return usagef("no prompt: pass it as arguments, \"-\" to read stdin, or --prompt-file")
 	}
 	s := &chatSession{e: e, o: o, convID: o.conv}
 	if err := s.prepare(ctx); err != nil {
 		return err
 	}
-	if !interactive {
-		res := s.turn(ctx, prompt)
-		if res.err != nil {
-			return res.err
-		}
-		if res.errFrame != nil {
-			return fmt.Errorf("the reply failed: %s: %s", res.errFrame.Code, res.errFrame.Message)
-		}
-		return nil
+	res := s.turn(ctx, prompt, true)
+	if res.err != nil {
+		return res.err
 	}
-	return s.repl(ctx)
+	if res.errFrame != nil {
+		return fmt.Errorf("the reply failed: %s: %s", res.errFrame.Code, res.errFrame.Message)
+	}
+	return nil
 }
 
-// prepare checks the daemon, brings the app forward, finds the model, and reads the load context.
+// prepare brings the app forward, finds the model, and writes the load context.
 func (s *chatSession) prepare(ctx context.Context) error {
 	e, o := s.e, s.o
 	e.foreground(ctx)
@@ -345,8 +357,8 @@ func (s *chatSession) prepare(ctx context.Context) error {
 		}
 		s.sdk = &srv
 	}
-	if !o.noContext && o.meterMode != "json" && !e.JSON {
-		s.ctxInfo = e.readLoadContext(ctx)
+	if !o.noContext {
+		e.emitLoadContext(ctx)
 	}
 	return nil
 }
@@ -419,46 +431,39 @@ func (s *chatSession) sendBody(prompt string) (chat.SendBody, error) {
 
 // turnResult is one turn's outcome.
 type turnResult struct {
-	convID   string
-	run      string
-	stats    *chat.Stats
-	report   meter.Report
-	samples  []meter.Sample
-	content  string
-	errFrame *chat.ErrorFrame
-	err      error
-	stopped  bool
-	wall     time.Duration
+	convID    string
+	run       string
+	stats     *chat.Stats
+	report    meter.Report
+	content   string
+	reasoning string
+	errFrame  *chat.ErrorFrame
+	err       error
+	stopped   bool
+	wall      time.Duration
 }
 
-// turn sends one message (or a regenerate) and follows it with the live meter.
-func (s *chatSession) turn(ctx context.Context, prompt string) turnResult {
-	return s.turnWith(ctx, prompt, true)
-}
-
-func (s *chatSession) turnWith(parent context.Context, prompt string, show bool) (res turnResult) {
+// turn sends one message (or a regenerate) and follows it, writing its records when show is set.
+func (s *chatSession) turn(parent context.Context, prompt string, show bool) (res turnResult) {
 	e, o := s.e, s.o
-	// The turn runs in the daemon; Ctrl-C stops it there (chat/stop) and we keep following until its `done`. A second
-	// Ctrl-C quits at once.
+	// The turn runs in the daemon: a signal or --stop-after stops it there (chat/stop) and the turn is followed to its
+	// `done`. A second signal quits at once.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	defer cancel()
 	var run string
 	var runMu sync.Mutex
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	defer func() {
-		signal.Stop(sig)
-		close(sig) // ends the stop goroutine below (no send can follow Stop)
-	}()
-	var stopped atomic.Bool
+	start := time.Now()
+	since := func() float64 { return time.Since(start).Seconds() }
 
 	if err := s.ensureConv(ctx); err != nil {
 		res.err = err
 		return
 	}
 	res.convID = s.convID
+	mode := "send"
 	var open chat.Opener
 	if o.regenerate {
+		mode = "regenerate"
 		body := chat.ContinueBody{ReasoningEffort: o.reasoning}
 		if o.thinkBudget != -1 {
 			tb := o.thinkBudget
@@ -481,30 +486,11 @@ func (s *chatSession) turnWith(parent context.Context, prompt string, show bool)
 		}
 		open = func(ctx context.Context) (*http.Response, error) { return chat.Send(ctx, e.Client(), s.convID, body) }
 	}
+	if show {
+		s.rec("turn", "conv", s.convID, "mode", mode, "model", s.modelKey, "prompt_chars", len([]rune(prompt)), "interval_s", e.Interval)
+	}
 
-	mode := o.meterMode
-	if e.JSON {
-		mode = "json"
-	}
-	if mode == "auto" {
-		if isTTY(e.Out) {
-			mode = "bar"
-		} else {
-			mode = "line"
-		}
-	}
-	if !show {
-		mode = "off"
-	}
-	var bar *statusBar
-	if mode == "bar" {
-		bar = newStatusBar(e.Out)
-		if !bar.active {
-			mode = "line"
-		}
-	}
-	jsonOut := json.NewEncoder(e.Out)
-	var logW *json.Encoder
+	var logF *os.File
 	if o.logPath != "" {
 		f, err := os.OpenFile(o.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
@@ -512,31 +498,49 @@ func (s *chatSession) turnWith(parent context.Context, prompt string, show bool)
 			return
 		}
 		defer f.Close()
-		logW = json.NewEncoder(f)
+		logF = f
 	}
-	// outMu orders the text (Follow's goroutine) and the meter lines (the ticker's). In line mode a meter line that would
-	// land mid-sentence (stdout and stderr on one terminal or pipe, as under `adb shell` without -t) starts on its own
-	// line instead.
-	var outMu sync.Mutex
-	midLine := false
-	splitLines := !isRegularFile(e.Err)
-	write := func(t string) {
-		if !show || o.noText || mode == "json" || t == "" {
+
+	// Stopping: a signal or --stop-after, once.
+	var stopped atomic.Bool
+	stopReply := func(reason string) {
+		if !stopped.CompareAndSwap(false, true) {
 			return
 		}
-		outMu.Lock()
-		defer outMu.Unlock()
-		if bar != nil && bar.active {
-			bar.Text(t)
-		} else {
-			io.WriteString(e.Out, t)
-			midLine = !strings.HasSuffix(t, "\n")
+		runMu.Lock()
+		r := run
+		runMu.Unlock()
+		if show {
+			s.rec("stop", "t", since(), "reason", reason, "run", r)
+		}
+		sctx, c := context.WithTimeout(context.Background(), 10*time.Second)
+		defer c()
+		if _, err := chat.Stop(sctx, e.Client(), s.convID, r); err != nil {
+			e.warn("stop failed", "error", err.Error())
 		}
 	}
-	ttyText := isTTY(e.Out)
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer func() {
+		signal.Stop(sig)
+		close(sig) // ends the goroutine below (no send can follow Stop)
+	}()
+	go func() {
+		n := 0
+		for range sig {
+			if n++; n > 1 {
+				cancel()
+				return
+			}
+			go stopReply("signal")
+		}
+	}()
+	if o.stopAfter > 0 {
+		t := time.AfterFunc(o.stopAfter, func() { stopReply("stop-after") })
+		defer t.Stop()
+	}
 
 	m := meter.New()
-	start := time.Now()
 	pollCtx, stopPolls := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	if !o.noPoll {
@@ -552,29 +556,18 @@ func (s *chatSession) turnWith(parent context.Context, prompt string, show bool)
 		ps = newProcSampler(ctx, e.App())
 		ps.EnginePid = s.enginePid
 		ps.Sample(ctx) // baseline
-	}
-	render := func(smp meter.Sample) {
-		if logW != nil {
-			logW.Encode(smp)
+		if ps.Err != nil && !s.procWarned {
+			s.procWarned = true
+			e.warn("no process samples", "error", ps.Err.Error())
 		}
-		switch mode {
-		case "bar":
-			bar.Status(meter.Line(smp, 0))
-		case "line":
-			outMu.Lock()
-			if o.noText && isTTY(e.Err) {
-				_, cols := sizeOf(e.Err)
-				fmt.Fprintf(e.Err, "\r\x1b[2K%s", meter.Line(smp, cols-1))
-			} else {
-				if midLine && splitLines {
-					io.WriteString(e.Err, "\n")
-					midLine = false
-				}
-				fmt.Fprintln(e.Err, meter.Line(smp, 0))
-			}
-			outMu.Unlock()
-		case "json":
-			jsonOut.Encode(map[string]any{"type": "sample", "sample": smp})
+	}
+	emitSample := func(smp meter.Sample) {
+		pairs := append(append([]any(nil), s.base...), meter.Pairs(smp)...)
+		if logF != nil {
+			io.WriteString(logF, formatRec(true, "sample", pairs))
+		}
+		if show && !o.noMeter {
+			e.rec("sample", pairs...)
 		}
 	}
 	wg.Add(1)
@@ -592,54 +585,34 @@ func (s *chatSession) turnWith(parent context.Context, prompt string, show bool)
 						m.Proc(info)
 					}
 				}
-				render(m.Tick())
+				emitSample(m.Tick())
 			}
-		}
-	}()
-	go func() {
-		stops := 0
-		for range sig {
-			stops++
-			if stops > 1 {
-				cancel()
-				return
-			}
-			runMu.Lock()
-			r := run
-			runMu.Unlock()
-			if show {
-				fmt.Fprintln(e.Err, "\n[stopping the reply: POST /api/v1/chat/stop; Ctrl-C again to quit]")
-			}
-			sctx, c := context.WithTimeout(context.Background(), 10*time.Second)
-			if _, err := chat.Stop(sctx, e.Client(), s.convID, r); err != nil && show {
-				fmt.Fprintln(e.Err, "stop failed:", err)
-			}
-			c()
-			stopped.Store(true)
 		}
 	}()
 
-	var content strings.Builder
-	inReasoning, sawAnswer := false, false
+	var content, reasoning strings.Builder
 	ev := chat.FollowEvents{
 		OnReconnect: func(attempt int, r string, from int, cause error) {
 			m.Reconnect()
-			if show && mode != "json" {
-				fmt.Fprintf(e.Err, "\n[reconnecting (%d/%d) to reply %s from seq %d: %v]\n", attempt, chat.ResumeAttempts, r, from, cause)
+			if show {
+				s.rec("reconnect", "t", since(), "attempt", attempt, "max", chat.ResumeAttempts, "run", r, "from_seq", from, "cause", cause.Error())
 			}
 		},
 	}
 	if o.events && show {
-		ev.OnComment = func(c string) { fmt.Fprintf(e.Out, ":%s\n", c) }
+		ev.OnComment = func(c string) { s.rec("comment", "t", since(), "text", c) }
 	}
 	runID, ferr := chat.Follow(ctx, e.Client(), s.convID, open, ev, func(f chat.Frame) error {
 		if f.Event != "reset" {
 			m.Frame(f.Event, f.At)
 		}
-		if mode == "json" {
-			jsonOut.Encode(map[string]any{"type": "frame", "event": f.Event, "seq": seqOf(f), "t": f.At.Sub(start).Seconds(), "data": f.Data})
-		} else if o.events && show {
-			fmt.Fprintf(e.Out, "%7.3fs %-10s seq=%-5s %s\n", f.At.Sub(start).Seconds(), f.Event, seqOf(f), f.Data)
+		t := f.At.Sub(start).Seconds()
+		if o.events && show {
+			var seq any
+			if f.HasSeq {
+				seq = f.Seq
+			}
+			s.rec("frame", "t", t, "event", f.Event, "seq", seq, "data", tail(f.Data))
 		}
 		switch f.Event {
 		case "meta":
@@ -650,10 +623,11 @@ func (s *chatSession) turnWith(parent context.Context, prompt string, show bool)
 			runMu.Unlock()
 		case "reset":
 			m.Reset()
-			if content.Len() > 0 && !o.events {
-				write("\n[the daemon replayed the reply from its start]\n")
-			}
 			content.Reset()
+			reasoning.Reset()
+			if show && !o.events {
+				s.rec("reset", "t", t)
+			}
 		case "progress":
 			var p chat.Progress
 			json.Unmarshal(f.Data, &p)
@@ -661,41 +635,28 @@ func (s *chatSession) turnWith(parent context.Context, prompt string, show bool)
 		case "reasoning":
 			var d chat.Delta
 			json.Unmarshal(f.Data, &d)
-			if !o.events && !o.hideReasoning {
-				if !inReasoning {
-					inReasoning = true
-					write(dim("[reasoning]\n", ttyText))
-				}
-				write(dim(d.Delta, ttyText))
-			}
+			reasoning.WriteString(d.Delta)
 		case "delta":
 			var d chat.Delta
 			json.Unmarshal(f.Data, &d)
 			content.WriteString(d.Delta)
-			if !o.events {
-				if inReasoning && !sawAnswer {
-					write(dim("\n[answer]\n", ttyText))
-				}
-				sawAnswer = true
-				write(d.Delta)
-			}
 		case "tool_call":
-			var t chat.ToolCall
-			json.Unmarshal(f.Data, &t)
-			if !o.events {
-				write(fmt.Sprintf("\n[tool %s %s %s]\n", t.Name, t.Status, compact(t.Args, 160)))
+			if show && !o.events {
+				var tc chat.ToolCall
+				json.Unmarshal(f.Data, &tc)
+				s.rec("tool_call", "t", t, "id", tc.ID, "name", tc.Name, "status", tc.Status, "args", tail(tc.Args))
 			}
 		case "notice":
-			var n struct {
-				Message string `json:"message"`
-			}
-			json.Unmarshal(f.Data, &n)
-			if !o.events {
-				write("\n[notice] " + n.Message + "\n")
+			if show && !o.events {
+				var n struct {
+					Message string `json:"message"`
+				}
+				json.Unmarshal(f.Data, &n)
+				s.rec("notice", "t", t, "message", n.Message)
 			}
 		case "compaction":
-			if !o.events {
-				write("\n[compaction " + compact(f.Data, 60) + "]\n")
+			if show && !o.events {
+				s.rec("compaction", "t", t, "data", tail(f.Data))
 			}
 		case "done":
 			var d chat.Done
@@ -713,42 +674,27 @@ func (s *chatSession) turnWith(parent context.Context, prompt string, show bool)
 	res.wall = time.Since(start)
 	stopPolls()
 	wg.Wait()
-	// The last partial interval.
+	// The last, partial interval.
 	if ps != nil {
 		if info, _, _ := ps.Sample(ctx); info.OK {
 			m.Proc(info)
 		}
 	}
-	last := m.Tick()
-	if logW != nil {
-		logW.Encode(last)
-	}
-	if bar != nil {
-		bar.Close()
-	}
-	if mode == "line" && o.noText && isTTY(e.Err) {
-		fmt.Fprintln(e.Err)
-	}
+	emitSample(m.Tick())
 	res.run = runID
 	res.stopped = stopped.Load()
 	res.content = content.String()
+	res.reasoning = reasoning.String()
 	res.report = m.Report()
-	res.samples = m.Samples()
-	if ferr != nil && !errors.Is(ferr, context.Canceled) {
-		res.err = ferr
-	} else if ferr != nil {
-		res.err = ferr
-	}
+	res.err = ferr
 	if show {
-		if mode == "json" {
-			jsonOut.Encode(map[string]any{"type": "result", "conversationId": s.convID, "run": runID, "stats": res.stats,
-				"report": res.report, "error": res.errFrame, "wallS": res.wall.Seconds()})
-		} else {
-			if !o.noText || o.events {
-				fmt.Fprintln(e.Out)
+		if !o.noText {
+			if res.reasoning != "" {
+				s.rec("reasoning", "chars", len([]rune(res.reasoning)), "text", res.reasoning)
 			}
-			s.printReport(e.Out, res)
+			s.rec("reply", "chars", len([]rune(res.content)), "text", str0(res.content))
 		}
+		s.report(res)
 	}
 	return res
 }
@@ -773,232 +719,55 @@ func (s *chatSession) lastAssistantID(ctx context.Context) (string, error) {
 	return "", errors.New("the conversation has no reply to regenerate")
 }
 
-func seqOf(f chat.Frame) string {
-	if f.HasSeq {
-		return fmt.Sprint(f.Seq)
-	}
-	return "-"
-}
-
-func dim(s string, tty bool) string {
-	if !tty {
-		return s
-	}
-	return "\x1b[2m" + s + "\x1b[0m"
-}
-
-func compact(raw json.RawMessage, n int) string {
-	s := strings.Join(strings.Fields(string(raw)), " ")
-	if len(s) > n {
-		s = s[:n] + "…"
-	}
-	return s
-}
-
-func f1(p *float64) string {
-	if p == nil {
-		return "-"
-	}
-	return fmt.Sprintf("%.1f", *p)
-}
-
-func f0(p *float64) string {
-	if p == nil {
-		return "-"
-	}
-	return fmt.Sprintf("%.0f", *p)
-}
-
-func secs(p *float64) string {
-	if p == nil {
-		return "-"
-	}
-	return fmt.Sprintf("%.2fs", *p/1000)
-}
-
-func (s *chatSession) printReport(w io.Writer, r turnResult) {
-	rule := strings.Repeat("─", 64)
-	fmt.Fprintln(w, rule)
-	state := "done"
+// state is the turn's end: done, stopped, error (an error frame) or failed (the turn could not be followed).
+func (r turnResult) state() string {
 	switch {
-	case r.errFrame != nil:
-		state = "error " + r.errFrame.Code + ": " + r.errFrame.Message
 	case r.err != nil:
-		state = "failed: " + r.err.Error()
-	case r.stats != nil && r.stats.Aborted:
-		state = "stopped"
+		return "failed"
+	case r.errFrame != nil:
+		return "error"
+	case r.stopped || (r.stats != nil && r.stats.Aborted):
+		return "stopped"
 	}
-	fmt.Fprintf(w, "reply %s in conversation %s: %s (wall %.2fs)\n", r.run, r.convID, state, r.wall.Seconds())
+	return "done"
+}
+
+// report writes the turn's report records.
+func (s *chatSession) report(r turnResult) {
+	var errCode, errMsg string
+	if r.errFrame != nil {
+		errCode, errMsg = r.errFrame.Code, r.errFrame.Message
+	} else if r.err != nil {
+		errMsg = r.err.Error()
+	}
+	s.rec("result", "conv", r.convID, "run", r.run, "state", r.state(), "error_code", errCode, "error_message", errMsg, "wall_s", r.wall)
 	if st := r.stats; st != nil {
-		fmt.Fprintf(w, "engine (llama.cpp timings, as the app shows them):\n")
-		fmt.Fprintf(w, "  prompt    %s tok (cached %s) in %s ms = %s t/s\n", f0(st.PromptTokens), f0(st.CachedTokens), f0(st.PromptMs), f1(st.PromptTps))
-		fmt.Fprintf(w, "  generate  %s tok in %s ms = %s t/s\n", f0(st.GenTokens), f0(st.GenMs), f1(st.Tps))
-		fmt.Fprintf(w, "  ttft %s  total %s  think %s  ctx %s/%s", secs(st.TtftMs), secs(st.TotalMs), secs(st.ThinkMs), f0(st.CtxUsed), f0(st.CtxMax))
-		if st.DraftTokens != nil && *st.DraftTokens > 0 && st.DraftAccepted != nil {
-			fmt.Fprintf(w, "  draft %.0f/%.0f accepted (%.1f%%)", *st.DraftAccepted, *st.DraftTokens, 100**st.DraftAccepted / *st.DraftTokens)
-		}
-		fmt.Fprintln(w)
+		s.rec("timings", "source", "engine", "prompt_tokens", st.PromptTokens, "cached_tokens", st.CachedTokens, "prompt_ms", st.PromptMs,
+			"prompt_tps", st.PromptTps, "gen_tokens", st.GenTokens, "gen_ms", st.GenMs, "gen_tps", st.Tps, "ttft_ms", st.TtftMs,
+			"total_ms", st.TotalMs, "think_ms", st.ThinkMs, "ctx_used", st.CtxUsed, "ctx_max", st.CtxMax,
+			"draft_tokens", st.DraftTokens, "draft_accepted", st.DraftAccepted, "model", st.Model)
 	}
 	rep := r.report
-	fmt.Fprintf(w, "measured here (one token per delta/reasoning frame, as the app's live counter):\n")
-	fmt.Fprintf(w, "  %d tokens (%d reasoning), first frame %.3fs, first token %.3fs, avg %.1f t/s over %.2fs\n",
-		rep.ClientTokens, rep.ReasoningTokens, rep.FirstFrameS, rep.TTFTS, rep.ClientAvg, rep.GenSpanS)
-	fmt.Fprintf(w, "  per %s: %s\n", s.e.Interval, rep.ClientInst)
-	fmt.Fprintf(w, "  stalls (intervals with no token): %d, reconnects: %d\n", rep.Stalls, rep.Reconnects)
+	pairs := []any{"tokens", rep.ClientTokens, "reasoning_tokens", rep.ReasoningTokens, "first_frame_s", rep.FirstFrameS}
+	if rep.TTFTS > 0 {
+		pairs = append(pairs, "ttft_s", rep.TTFTS, "span_s", rep.GenSpanS, "avg_tps", rep.ClientAvg)
+	}
+	pairs = append(pairs, rep.ClientInst.Pairs("inst_tps")...)
+	pairs = append(pairs, "stalls", rep.Stalls, "reconnects", rep.Reconnects)
+	s.rec("client", pairs...)
 	if rep.DaemonInst.N > 0 || rep.DaemonAvg > 0 {
-		fmt.Fprintf(w, "daemon (liveGeneration.outputTokens): avg %.1f t/s; per %s: %s\n", rep.DaemonAvg, s.e.Interval, rep.DaemonInst)
+		s.rec("daemon", append([]any{"avg_tps", rep.DaemonAvg}, rep.DaemonInst.Pairs("inst_tps")...)...)
 	}
 	if rep.EngineInst.N > 0 {
-		fmt.Fprintf(w, "engine /slots n_decoded: per %s: %s\n", s.e.Interval, rep.EngineInst)
+		s.rec("engine_slots", rep.EngineInst.Pairs("inst_tps")...)
 	}
 	if rep.CPU.N > 0 {
-		fmt.Fprintf(w, "app process: cpu%% %s\n  busy cores %s, cpuset %s", rep.CPU, orDash(strings.Join(rep.Cores, " ")), orDash(strings.Join(rep.Cpusets, " ")))
+		pp := append(rep.CPU.Pairs("cpu_pct"), "cores", strings.Join(rep.Cores, " "), "cpusets", strings.Join(rep.Cpusets, " "))
 		if rep.MaxTempC > 0 {
-			fmt.Fprintf(w, ", hottest %.0f°C", rep.MaxTempC)
+			pp = append(pp, "max_temp_c", rep.MaxTempC)
 		}
-		fmt.Fprintln(w)
+		s.rec("process", pp...)
 	}
-	s.ctxInfo.print(w)
-}
-
-func (s *chatSession) repl(ctx context.Context) error {
-	e := s.e
-	// Ctrl-C belongs to the REPL, not to Main's context: during a turn it stops the reply (turnWith), at the prompt it
-	// quits. The requests run on a context no signal cancels, so the chat goes on after a stopped reply.
-	ctx = context.WithoutCancel(ctx)
-	var inTurn atomic.Bool
-	psig := make(chan os.Signal, 1)
-	signal.Notify(psig, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(psig)
-	go func() {
-		for range psig {
-			if !inTurn.Load() {
-				fmt.Fprintln(e.Out)
-				os.Exit(130)
-			}
-		}
-	}()
-	turn := func(prompt string) turnResult {
-		inTurn.Store(true)
-		defer inTurn.Store(false)
-		return s.turn(ctx, prompt)
-	}
-	in := bufio.NewScanner(os.Stdin)
-	in.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	fmt.Fprintln(e.Out, "interactive chat through the app's pipeline. /help for commands, Ctrl-C stops a reply; Ctrl-C at the prompt or Ctrl-D quits.")
-	var lastRes *turnResult
-	for {
-		if s.convID != "" {
-			fmt.Fprintf(e.Out, "\n[%s] > ", short(s.convID))
-		} else {
-			fmt.Fprint(e.Out, "\n[new chat] > ")
-		}
-		if !in.Scan() {
-			fmt.Fprintln(e.Out)
-			return in.Err()
-		}
-		line := in.Text()
-		for strings.HasSuffix(line, "\\") && in.Scan() {
-			line = strings.TrimSuffix(line, "\\") + "\n" + in.Text()
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "/") {
-			f := strings.Fields(trimmed)
-			switch f[0] {
-			case "/quit", "/exit", "/q":
-				return nil
-			case "/help":
-				fmt.Fprintln(e.Out, `/new               start a new chat on the next message
-/conv ID           continue another conversation
-/set k=v …         the chat's sampling (temp topP topK minP repeatPenalty presencePenalty frequencyPenalty)
-/system TEXT       system prompt for the next new chat
-/think N           thinking budget for the next turns (-1 = default, 0 = off)
-/reasoning LEVEL   reasoning effort for the next turns ("" to stop sending it)
-/regen             regenerate the last reply
-/stats             the last turn's report again
-/status            the daemon's status
-/quit              leave (the chat stays in the app)
-a line ending in \ continues on the next line`)
-			case "/new":
-				s.convID = ""
-			case "/conv":
-				if len(f) > 1 {
-					s.convID = f[1]
-				}
-			case "/set":
-				add := map[string]any{}
-				for _, a := range f[1:] {
-					k, v, ok := strings.Cut(a, "=")
-					if !ok {
-						continue
-					}
-					var n float64
-					if _, err := fmt.Sscan(v, &n); err == nil {
-						add[k] = n
-						s.o.sampling[k] = n
-					}
-				}
-				if s.convID != "" {
-					if err := s.patchSampling(ctx, add); err != nil {
-						fmt.Fprintln(e.Err, "error:", explain(e, err))
-					}
-				}
-			case "/system":
-				s.o.system = strings.TrimSpace(strings.TrimPrefix(trimmed, "/system"))
-			case "/think":
-				if len(f) > 1 {
-					fmt.Sscan(f[1], &s.o.thinkBudget)
-				}
-			case "/reasoning":
-				s.o.reasoning = ""
-				if len(f) > 1 {
-					s.o.reasoning = f[1]
-				}
-			case "/regen":
-				if s.convID == "" {
-					fmt.Fprintln(e.Err, "nothing to regenerate yet")
-					continue
-				}
-				s.o.regenerate = true
-				r := turn("")
-				s.o.regenerate = false
-				lastRes = &r
-				if r.err != nil {
-					fmt.Fprintln(e.Err, "error:", explain(e, r.err))
-				}
-			case "/stats":
-				if lastRes != nil {
-					s.printReport(e.Out, *lastRes)
-				}
-			case "/status":
-				printStatus(ctx, e)
-			default:
-				fmt.Fprintln(e.Err, "unknown command; /help")
-			}
-			continue
-		}
-		if s.convID == "" {
-			// The model may have changed since the last chat.
-			if st, err := e.get(ctx, "/api/v1/status"); err == nil {
-				s.modelKey = str(st, "model", "key")
-			}
-		}
-		r := turn(line)
-		lastRes = &r
-		if r.err != nil {
-			fmt.Fprintln(e.Err, "error:", explain(e, r.err))
-		}
-	}
-}
-
-func short(id string) string {
-	if len(id) > 8 {
-		return id[:8]
-	}
-	return id
 }
 
 // waitIdle waits until the daemon runs nothing (GET /api/v1/activity: no items, the engine not generating).
@@ -1023,7 +792,7 @@ func runPerf(ctx context.Context, e *Env, args []string) error {
 	keep := fs.Bool("keep", false, "keep the chats")
 	cooldown := fs.Duration("cooldown", time.Second, "pause between runs once the daemon is idle")
 	csvPath := fs.String("csv", "", "write one row per run to this file")
-	quiet := fs.Bool("quiet", false, "no live meter, only the summary")
+	runsOnly := fs.Bool("runs-only", false, "only perf_run and perf_summary records")
 	vary := fs.Bool("vary", false, "start each run's prompt with its run number, so llama-server's prompt cache cannot reuse the last run's")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -1033,16 +802,15 @@ func runPerf(ctx context.Context, e *Env, args []string) error {
 	if err := e.needKey(); err != nil {
 		return err
 	}
-	prompt := strings.Join(pos, " ")
+	prompt, err := readPrompt(pos, o)
+	if err != nil {
+		return err
+	}
 	if prompt == "" {
 		prompt = "Write a detailed, roughly 300-word explanation of how a CPU cache hierarchy works, from L1 to main memory."
 	}
-	if *quiet || o.meterMode == "auto" {
-		if *quiet {
-			o.meterMode = "off"
-		} else {
-			o.meterMode = "line"
-		}
+	if *runsOnly {
+		o.noContext = true
 	}
 	o.noText = true
 	s := &chatSession{e: e, o: o, convID: o.conv}
@@ -1062,12 +830,14 @@ func runPerf(ctx context.Context, e *Env, args []string) error {
 	type row struct {
 		i                    int
 		ttft, pp, tg         float64
-		promptTok, genTok    float64
+		promptTok, cachedTok float64
+		genTok               float64
 		clientAvg, daemonAvg float64
 		cpuP50               float64
 		cores, cpuset        string
 		temp                 float64
 		state                string
+		conv                 string
 	}
 	var rows []row
 	total := *warmup + *n
@@ -1075,12 +845,12 @@ func runPerf(ctx context.Context, e *Env, args []string) error {
 		if ctx.Err() != nil {
 			break
 		}
-		label := fmt.Sprintf("run %d/%d", i-*warmup+1, *n)
+		label := fmt.Sprint(i - *warmup + 1)
 		if i < *warmup {
-			label = fmt.Sprintf("warm-up %d/%d", i+1, *warmup)
+			label = fmt.Sprintf("w%d", i+1)
 		}
 		if !e.waitIdle(ctx, 2*time.Minute) {
-			fmt.Fprintln(e.Err, "warning: the daemon still has work running; starting anyway")
+			e.warn("the daemon still has work running; starting anyway", "run", label)
 		}
 		if i > 0 && *cooldown > 0 {
 			select {
@@ -1091,87 +861,94 @@ func runPerf(ctx context.Context, e *Env, args []string) error {
 		if !*sameConv && o.conv == "" {
 			s.convID = "" // a new chat per run (llama-server's own prompt cache may still reuse an identical prompt: --vary)
 		}
-		fmt.Fprintf(e.Err, "── %s ──\n", label)
 		runPrompt := prompt
 		if *vary {
 			runPrompt = fmt.Sprintf("(run %d) %s", i+1, prompt)
 		}
-		res := s.turnWith(ctx, runPrompt, !*quiet)
+		s.base = []any{"run", label}
+		res := s.turn(ctx, runPrompt, !*runsOnly)
 		if res.err != nil {
 			return res.err
 		}
 		if i < *warmup {
 			continue
 		}
-		r := row{i: i - *warmup + 1, state: "ok"}
+		r := row{i: i - *warmup + 1, state: res.state(), conv: res.convID}
 		if res.errFrame != nil {
-			r.state = res.errFrame.Code
+			r.state = "error:" + res.errFrame.Code
 		}
+		r.ttft, r.pp, r.tg, r.promptTok, r.cachedTok, r.genTok = math.NaN(), math.NaN(), math.NaN(), math.NaN(), math.NaN(), math.NaN()
 		if st := res.stats; st != nil {
-			r.ttft = val(st.TtftMs) / 1000
-			r.pp, r.tg = val(st.PromptTps), val(st.Tps)
-			r.promptTok, r.genTok = val(st.PromptTokens), val(st.GenTokens)
-			if st.Aborted {
-				r.state = "stopped"
-			}
+			r.ttft = opt(st.TtftMs)
+			r.pp, r.tg = opt(st.PromptTps), opt(st.Tps)
+			r.promptTok, r.cachedTok, r.genTok = opt(st.PromptTokens), opt(st.CachedTokens), opt(st.GenTokens)
 		}
-		r.clientAvg, r.daemonAvg = res.report.ClientAvg, res.report.DaemonAvg
-		r.cpuP50 = res.report.CPU.P50
+		r.clientAvg, r.daemonAvg = nonZeroF(res.report.ClientAvg), nonZeroF(res.report.DaemonAvg)
+		r.cpuP50 = nonZeroF(res.report.CPU.P50)
 		r.cores, r.cpuset = strings.Join(res.report.Cores, " "), strings.Join(res.report.Cpusets, " ")
-		r.temp = res.report.MaxTempC
+		r.temp = nonZeroF(res.report.MaxTempC)
 		rows = append(rows, r)
-		if *quiet {
-			fmt.Fprintf(e.Err, "  tg %.2f t/s  pp %.1f t/s  ttft %.2fs\n", r.tg, r.pp, r.ttft)
-		}
 	}
+	s.base = nil
 	if len(rows) == 0 {
 		return errors.New("no run finished")
 	}
-	fmt.Fprintln(e.Out)
-	fmt.Fprintf(e.Out, "%-4s %8s %9s %9s %7s %7s %9s %9s %7s %-10s %-12s %5s %s\n",
-		"run", "ttft s", "pp t/s", "tg t/s", "p tok", "g tok", "here t/s", "daemon", "cpu%", "cores", "cpuset", "temp", "state")
-	var ttft, pp, tg, here []float64
+	// A value a run did not report (NaN) is left out of its perf_run record and of the summaries.
+	var ttft, pp, tg, here, daemon []float64
+	add := func(xs []float64, x float64) []float64 {
+		if math.IsNaN(x) {
+			return xs
+		}
+		return append(xs, x)
+	}
 	for _, r := range rows {
-		fmt.Fprintf(e.Out, "%-4d %8.2f %9.1f %9.2f %7.0f %7.0f %9.1f %9.1f %7.0f %-10s %-12s %5.0f %s\n",
-			r.i, r.ttft, r.pp, r.tg, r.promptTok, r.genTok, r.clientAvg, r.daemonAvg, r.cpuP50, r.cores, r.cpuset, r.temp, r.state)
-		if r.state == "ok" {
-			ttft, pp, tg, here = append(ttft, r.ttft), append(pp, r.pp), append(tg, r.tg), append(here, r.clientAvg)
+		e.rec("perf_run", "run", r.i, "state", r.state, "conv", r.conv, "ttft_ms", r.ttft, "prompt_tps", r.pp, "gen_tps", r.tg,
+			"prompt_tokens", r.promptTok, "cached_tokens", r.cachedTok, "gen_tokens", r.genTok, "client_tps", r.clientAvg,
+			"daemon_tps", r.daemonAvg, "cpu_pct_p50", r.cpuP50, "cores", r.cores, "cpuset", r.cpuset, "max_temp_c", r.temp)
+		if r.state == "done" {
+			ttft, pp, tg, here, daemon = add(ttft, r.ttft), add(pp, r.pp), add(tg, r.tg), add(here, r.clientAvg), add(daemon, r.daemonAvg)
 		}
 	}
-	fmt.Fprintln(e.Out)
-	fmt.Fprintf(e.Out, "generation t/s (engine): %s\n", meter.Summarize(tg))
-	fmt.Fprintf(e.Out, "prompt t/s (engine):     %s\n", meter.Summarize(pp))
-	fmt.Fprintf(e.Out, "ttft s:                  %s\n", meter.Summarize(ttft))
-	fmt.Fprintf(e.Out, "generation t/s (here):   %s\n", meter.Summarize(here))
-	s.ctxInfo.print(e.Out)
+	for _, m := range []struct {
+		name string
+		xs   []float64
+	}{{"gen_tps", tg}, {"prompt_tps", pp}, {"ttft_ms", ttft}, {"client_tps", here}, {"daemon_tps", daemon}} {
+		d := meter.Summarize(m.xs)
+		e.rec("perf_summary", append([]any{"metric", m.name}, d.Pairs("")...)...)
+	}
 	if *csvPath != "" {
 		f, err := os.Create(*csvPath)
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		fmt.Fprintln(f, "run,ttft_s,prompt_tps,gen_tps,prompt_tokens,gen_tokens,client_tps,daemon_tps,cpu_p50,cores,cpuset,max_temp_c,state")
+		fmt.Fprintln(f, "run,state,ttft_ms,prompt_tps,gen_tps,prompt_tokens,cached_tokens,gen_tokens,client_tps,daemon_tps,cpu_pct_p50,cores,cpuset,max_temp_c")
+		c := func(x float64, prec int) string { // an empty cell for a value the run did not report
+			if math.IsNaN(x) {
+				return ""
+			}
+			return strconv.FormatFloat(x, 'f', prec, 64)
+		}
 		for _, r := range rows {
-			fmt.Fprintf(f, "%d,%.3f,%.2f,%.3f,%.0f,%.0f,%.2f,%.2f,%.0f,%q,%q,%.1f,%s\n",
-				r.i, r.ttft, r.pp, r.tg, r.promptTok, r.genTok, r.clientAvg, r.daemonAvg, r.cpuP50, r.cores, r.cpuset, r.temp, r.state)
+			fmt.Fprintf(f, "%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%q,%q,%s\n", r.i, r.state, c(r.ttft, 0), c(r.pp, 2), c(r.tg, 3),
+				c(r.promptTok, 0), c(r.cachedTok, 0), c(r.genTok, 0), c(r.clientAvg, 2), c(r.daemonAvg, 2), c(r.cpuP50, 0), r.cores, r.cpuset, c(r.temp, 1))
 		}
 	}
 	return nil
 }
 
-func val(p *float64) float64 {
+// opt is a reported value, NaN when it was not reported.
+func opt(p *float64) float64 {
 	if p == nil {
-		return 0
+		return math.NaN()
 	}
 	return *p
 }
 
-// sortedKeys is the keys of m in order.
-func sortedKeys(m map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+// nonZeroF is x, NaN when it is 0 (not measured).
+func nonZeroF(x float64) float64 {
+	if x == 0 {
+		return math.NaN()
 	}
-	sort.Strings(keys)
-	return keys
+	return x
 }

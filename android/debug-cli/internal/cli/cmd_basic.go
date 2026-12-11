@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,9 +12,8 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
-	"sync"
-	"text/tabwriter"
 	"time"
 
 	"turbollm.dev/tdbg/internal/android"
@@ -27,7 +27,9 @@ const helpLogin = `tdbg login <key>
 Saves an API key for the app's daemon. Create it in the app: Customize → Connect → API keys →
 New key (it is shown once). The key is checked against the running app (GET /api/v1/keys) and
 stored 0600 in the first writable of $TDBG_HOME, $HOME/.config/tdbg, /data/local/tmp/.tdbg.
-$TDBG_KEY or --key override it for one run. Revoking the key in the app ends its access.`
+$TDBG_KEY or --key override it for one run. Revoking the key in the app ends its access.
+
+records: ok action=login verified=true|false key_name=… path=…`
 
 func runLogin(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("login", "login <key>")
@@ -40,29 +42,26 @@ func runLogin(ctx context.Context, e *Env, args []string) error {
 	}
 	key := strings.TrimSpace(pos[0])
 	if !strings.HasPrefix(key, "tllm-") {
-		fmt.Fprintln(e.Err, "warning: TurboLLM keys start with tllm-")
+		e.warn("TurboLLM keys start with tllm-")
 	}
 	e.Key = key
 	e.client = nil
 	var keys struct {
 		Keys []map[string]any `json:"keys"`
 	}
+	verified := false
+	name := ""
 	verr := e.Client().Get(ctx, "/api/v1/keys", &keys)
 	switch {
 	case verr == nil:
-		name := ""
+		verified = true
 		for _, k := range keys.Keys {
 			if p := str(k, "prefix"); p != "" && strings.HasPrefix(key, p) {
 				name = str(k, "name")
 			}
 		}
-		if name != "" {
-			fmt.Fprintf(e.Out, "key accepted by the app's daemon (key %q)\n", name)
-		} else {
-			fmt.Fprintln(e.Out, "key accepted by the app's daemon")
-		}
 	case client.Unreachable(verr):
-		fmt.Fprintf(e.Err, "warning: could not check the key, nothing answers on %s:%d (the app is not running?); saving it anyway\n", e.Host, e.Port)
+		e.warn("could not check the key: nothing answers (the app is not running?); saving it anyway", "host", e.Host, "port", e.Port)
 	default:
 		return verr
 	}
@@ -78,7 +77,7 @@ func runLogin(ctx context.Context, e *Env, args []string) error {
 	if err != nil {
 		return fmt.Errorf("saving %s: %w", p, err)
 	}
-	fmt.Fprintln(e.Out, "saved to", p)
+	e.ok("login", "verified", verified, "key_name", name, "path", p)
 	return nil
 }
 
@@ -89,9 +88,15 @@ func runLogout(ctx context.Context, e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(e.Out, "key removed from", p)
+	e.ok("logout", "path", p)
 	return nil
 }
+
+const helpWhoami = `tdbg whoami
+
+records:
+  daemon host=… port=… version=… pid=… package=…      (GET /healthz)
+  key prefix=… source=saved|env|flag|none config=… accepted=true name=… created_at=… last_used_at=…`
 
 func runWhoami(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("whoami", "whoami")
@@ -102,30 +107,29 @@ func runWhoami(ctx context.Context, e *Env, args []string) error {
 	if err := e.Client().JSON(ctx, client.Request{Method: http.MethodGet, Path: "/healthz", NoKey: true}, &hz); err != nil {
 		return err
 	}
-	fmt.Fprintf(e.Out, "daemon:   %s:%d  version %s  pid %s\n", e.Host, e.Port, str(hz, "version"), str(hz, "pid"))
-	fmt.Fprintf(e.Out, "package:  %s\n", e.Package)
-	src := "saved (" + e.cfgPath + ")"
-	if os.Getenv("TDBG_KEY") != "" {
-		src = "$TDBG_KEY"
-	}
+	e.rec("daemon", "host", e.Host, "port", e.Port, "version", str(hz, "version"), "pid", numOrNil(hz, "pid"), "package", e.Package)
 	if e.Key == "" {
-		fmt.Fprintln(e.Out, "key:      none — create one in the app (Customize → Connect → API keys) and run tdbg login <key>")
+		e.rec("key", "source", "none", "hint", "create one in the app (Customize → Connect → API keys) and run tdbg login <key>")
 		return nil
 	}
-	fmt.Fprintf(e.Out, "key:      %s… from %s\n", e.Key[:min(len(e.Key), 9)], src)
+	src := e.keySource
+	if e.Key != e.loadedKey {
+		src = "flag"
+	}
 	var keys struct {
 		Keys []map[string]any `json:"keys"`
 	}
 	if err := e.Client().Get(ctx, "/api/v1/keys", &keys); err != nil {
 		return err
 	}
+	pairs := []any{"prefix", e.Key[:min(len(e.Key), 9)], "source", src, "config", e.cfgPath, "accepted", true}
 	for _, k := range keys.Keys {
 		if p := str(k, "prefix"); p != "" && strings.HasPrefix(e.Key, p) {
-			fmt.Fprintf(e.Out, "          accepted: %q, created %s, last used %s\n", str(k, "name"), str(k, "createdAt"), str(k, "lastUsedAt"))
-			return nil
+			pairs = append(pairs, "name", str(k, "name"), "created_at", str(k, "createdAt"), "last_used_at", str(k, "lastUsedAt"))
+			break
 		}
 	}
-	fmt.Fprintln(e.Out, "          accepted")
+	e.rec("key", pairs...)
 	return nil
 }
 
@@ -137,7 +141,16 @@ const helpApp = `tdbg app status|start|restart|stop
            and wait for its daemon; with the app running, it only comes to the front
   restart  am force-stop, then start: a fresh process, a fresh daemon (Node starts once per
            process), the model reloaded as the app reloads it at start
-  stop     am force-stop`
+  stop     am force-stop
+
+records (status):
+  install package=… installed=true version_name=… version_code=… target_sdk=… debuggable=… updated=…
+  process running=true pid=… cpuset=… oom_score_adj=… oom_band=… threads=… rss_mb=… cgroups=…
+  screen state=… awake=…
+  top activity=… app_on_top=…
+  thermal status=… name=…
+  daemon host=… port=… up=… version=… pid=…
+records (start, restart, stop): ok action=stop|start …, then daemon up=true after_s=… pid=…`
 
 func runApp(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("app", "app status|start|restart|stop")
@@ -158,13 +171,13 @@ func runApp(ctx context.Context, e *Env, args []string) error {
 		if err := app.ForceStop(ctx); err != nil {
 			return err
 		}
-		fmt.Fprintln(e.Out, "stopped", app.Package)
+		e.ok("stop", "package", app.Package)
 		return nil
 	case "restart":
 		if err := app.ForceStop(ctx); err != nil {
 			return err
 		}
-		fmt.Fprintln(e.Out, "stopped", app.Package)
+		e.ok("stop", "package", app.Package)
 		android.WaitFor(ctx, 5*time.Second, 200*time.Millisecond, func() bool { return app.Pid(ctx) == 0 })
 		fallthrough
 	case "start":
@@ -172,21 +185,19 @@ func runApp(ctx context.Context, e *Env, args []string) error {
 		if err != nil {
 			return err
 		}
-		if e.Verbose {
-			fmt.Fprint(e.Err, out)
-		}
-		fmt.Fprintf(e.Out, "started %s, waiting for its daemon on %s:%d", app.Component(), e.Host, e.Port)
+		e.ok("start", "component", app.Component(), "am", strings.TrimSpace(out))
 		t0 := time.Now()
 		ok := android.WaitFor(ctx, *timeout, 500*time.Millisecond, func() bool {
-			fmt.Fprint(e.Out, ".")
 			var hz map[string]any
 			return e.Client().JSON(ctx, client.Request{Method: http.MethodGet, Path: "/healthz", NoKey: true, Timeout: 2 * time.Second}, &hz) == nil
 		})
-		fmt.Fprintln(e.Out)
 		if !ok {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("the daemon did not answer within %s (tdbg logcat --all, or tdbg logs daemon on a debug build)", *timeout)
 		}
-		fmt.Fprintf(e.Out, "daemon up after %.1fs (pid %d)\n", time.Since(t0).Seconds(), app.Pid(ctx))
+		e.rec("daemon", "up", true, "after_s", time.Since(t0), "pid", nonZero(app.Pid(ctx)), "host", e.Host, "port", e.Port)
 		return nil
 	}
 	return usagef("app: unknown subcommand %q", sub)
@@ -194,187 +205,131 @@ func runApp(ctx context.Context, e *Env, args []string) error {
 
 func appStatus(ctx context.Context, e *Env) error {
 	app := e.App()
-	w := tabwriter.NewWriter(e.Out, 0, 4, 2, ' ', 0)
-	defer w.Flush()
 	info, err := app.PackageInfo(ctx)
-	if err != nil {
-		fmt.Fprintf(w, "install:\t%v\n", err)
-	} else if !info.Installed {
-		fmt.Fprintf(w, "install:\t%s is not installed\n", app.Package)
-	} else {
-		dbg := "release (not debuggable: run-as, logs daemon/llama and engine-direct unavailable)"
-		if info.Debuggable {
-			dbg = "debuggable"
-		}
-		fmt.Fprintf(w, "install:\t%s %s (versionCode %s, targetSdk %s), %s\n", app.Package, info.VersionName, info.VersionCode, info.TargetSdk, dbg)
-		fmt.Fprintf(w, "updated:\t%s\n", info.LastUpdateTime)
+	switch {
+	case err != nil:
+		e.rec("install", "package", app.Package, "error", err.Error())
+	case !info.Installed:
+		e.rec("install", "package", app.Package, "installed", false)
+	default:
+		e.rec("install", "package", app.Package, "installed", true, "version_name", info.VersionName, "version_code", info.VersionCode,
+			"target_sdk", info.TargetSdk, "debuggable", info.Debuggable, "updated", info.LastUpdateTime, "first_install", info.FirstInstall)
 	}
 	pid := app.Pid(ctx)
 	if pid == 0 {
-		fmt.Fprintf(w, "process:\tnot running (tdbg app start)\n")
+		e.rec("process", "running", false)
+	} else if snap, err := android.ReadProc(pid); err == nil {
+		e.rec("process", "running", true, "pid", pid, "cpuset", snap.Cpuset, "oom_score_adj", snap.OomScoreAdj, "oom_band", android.OomLabel(snap.OomScoreAdj),
+			"threads", snap.Threads, "rss_mb", float64(snap.RSSKB)/1024, "cgroups", snap.Cgroups)
 	} else {
-		fmt.Fprintf(w, "process:\tpid %d\n", pid)
-		if snap, err := android.ReadProc(pid); err == nil {
-			fmt.Fprintf(w, "scheduling:\tcpuset %s, oom_score_adj %s (%s), %d threads, RSS %.0f MiB\n",
-				orDash(snap.Cpuset), snap.OomScoreAdj, android.OomLabel(snap.OomScoreAdj), snap.Threads, float64(snap.RSSKB)/1024)
-		} else {
-			fmt.Fprintf(w, "scheduling:\t%v\n", err)
-		}
+		e.rec("process", "running", true, "pid", pid, "error", err.Error())
 	}
 	if awake, state, ok := android.ScreenAwake(ctx); ok {
-		note := ""
-		if !awake {
-			note = " (the app is scheduled as with the screen off)"
-		}
-		fmt.Fprintf(w, "screen:\t%s%s\n", state, note)
+		e.rec("screen", "state", state, "awake", awake)
 	}
 	if top := android.ResumedActivity(ctx); top != "" {
-		fmt.Fprintf(w, "on top:\t%s\n", top)
+		e.rec("top", "activity", top, "app_on_top", strings.HasPrefix(top, e.Package+"/"))
 	}
 	if ts := android.ThermalStatus(ctx); ts >= 0 {
-		fmt.Fprintf(w, "thermal:\t%d (%s)\n", ts, android.ThermalStatusName(ts))
+		e.rec("thermal", "status", ts, "name", android.ThermalStatusName(ts))
 	}
 	var hz map[string]any
 	if err := e.Client().JSON(ctx, client.Request{Method: http.MethodGet, Path: "/healthz", NoKey: true, Timeout: 3 * time.Second}, &hz); err != nil {
-		fmt.Fprintf(w, "daemon:\tnot answering on %s:%d\n", e.Host, e.Port)
+		e.rec("daemon", "host", e.Host, "port", e.Port, "up", false, "error", err.Error())
 	} else {
-		fmt.Fprintf(w, "daemon:\t%s:%d version %s\n", e.Host, e.Port, str(hz, "version"))
+		e.rec("daemon", "host", e.Host, "port", e.Port, "up", true, "version", str(hz, "version"), "pid", numOrNil(hz, "pid"))
 	}
 	return nil
 }
 
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
-}
+const helpStatus = `tdbg status
 
-const helpStatus = `tdbg status [--watch]
+GET /api/v1/status as one record (tdbg watch samples it every interval):
 
-GET /api/v1/status: the engine (state, id, kind, pid, port), the loaded model, the live
-generation (phase, pct, output tokens), the session's engine stats (average prompt and
-generation t/s), auto-tune, downloads. --json for everything; --watch redraws every --interval.`
+  status version uptime_s engine_id engine_name engine_kind engine_state engine_pid engine_port
+         serving_name serving_kind model_key model_name quant ctx load_ms last_model last_engine
+         gen_phase gen_pct gen_tok requests in_tokens out_tokens avg_prompt_tps avg_gen_tps
+         active_requests bench_model bench_step bench_best_tps pool_models downloads_active
+  engine_error code=… message=…       when the engine failed, then one engine_error_log line=… per line`
 
 func runStatus(ctx context.Context, e *Env, args []string) error {
-	fs := e.flags("status", "status [--watch]")
-	watch := fs.Bool("watch", false, "redraw every --interval")
+	fs := e.flags("status", "status")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
 	if err := e.needKey(); err != nil {
 		return err
 	}
-	if !*watch {
-		return printStatus(ctx, e)
-	}
-	for {
-		if isTTY(e.Out) {
-			fmt.Fprint(e.Out, "\x1b[H\x1b[2J")
-		}
-		if err := printStatus(ctx, e); err != nil {
-			fmt.Fprintln(e.Err, explain(e, err))
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(e.Interval):
-		}
-	}
-}
-
-func printStatus(ctx context.Context, e *Env) error {
-	var raw []byte
-	if err := e.Client().Get(ctx, "/api/v1/status", &raw); err != nil {
+	st, err := e.get(ctx, "/api/v1/status")
+	if err != nil {
 		return err
 	}
-	if e.JSON {
-		return e.printRaw(raw)
-	}
-	var st map[string]any
-	json.Unmarshal(raw, &st)
-	w := tabwriter.NewWriter(e.Out, 0, 4, 2, ' ', 0)
-	defer w.Flush()
-	eng := obj(st["engine"])
-	fmt.Fprintf(w, "daemon:\t%s, up %ss\n", str(st, "version"), str(st, "uptimeSec"))
-	fmt.Fprintf(w, "engine:\t%s (%s, kind %s) %s", str(eng, "name"), str(eng, "id"), str(eng, "kind"), strings.ToUpper(str(eng, "state")))
-	if p := str(eng, "pid"); p != "" {
-		fmt.Fprintf(w, " pid %s", p)
-	}
-	if p := str(eng, "port"); p != "" {
-		fmt.Fprintf(w, " port %s", p)
-	}
-	if s := str(eng, "servingName"); s != "" {
-		fmt.Fprintf(w, " serving %s (%s)", s, str(eng, "servingKind"))
-	}
-	fmt.Fprintln(w)
-	if er := obj(eng["error"]); er != nil {
-		fmt.Fprintf(w, "engine error:\t%s: %s\n", str(er, "code"), str(er, "message"))
-		for _, l := range list(er["logTail"]) {
-			fmt.Fprintf(w, "\t  %v\n", l)
-		}
-	}
-	if m := obj(st["model"]); m != nil {
-		fmt.Fprintf(w, "model:\t%s  %s  key %s  ctx %s", str(m, "name"), str(m, "quant"), str(m, "key"), str(m, "ctx"))
-		if v, ok := num(m, "loadElapsedMs"); ok && v > 0 {
-			fmt.Fprintf(w, "  loaded in %.0fms", v)
-		}
-		fmt.Fprintln(w)
-	} else {
-		fmt.Fprintf(w, "model:\tnone loaded (last: %s on %s)\n", orDash(str(st, "lastLoaded", "modelKey")), orDash(str(st, "lastLoaded", "engineId")))
-	}
-	if lg := obj(st["liveGeneration"]); lg != nil {
-		fmt.Fprintf(w, "generating:\tphase %s, pct %s, output tokens %s\n", str(lg, "phase"), str(lg, "pct"), str(lg, "outputTokens"))
-	}
-	if es := obj(st["engineStats"]); es != nil {
-		fmt.Fprintf(w, "session stats:\t%s requests, %s in / %s out tokens, avg prompt %s t/s, avg gen %s t/s, active %s\n",
-			str(es, "requests"), str(es, "inputTokens"), str(es, "outputTokens"), fmtNum(es, "avgPromptTps"), fmtNum(es, "avgGenTps"), str(es, "activeRequests"))
-	}
-	if b := obj(st["bench"]); b != nil && (b["running"] == true || b["done"] == true) {
-		fmt.Fprintf(w, "auto-tune:\t%s %s, best %s t/s\n", str(b, "modelKey"), str(b, "step"), fmtNum(b, "bestTps"))
-	}
-	if pm, ok := num(st, "poolModels"); ok && pm > 0 {
-		fmt.Fprintf(w, "pool models:\t%.0f\n", pm)
-	}
-	if n, ok := num(st, "downloads", "active"); ok && n > 0 {
-		fmt.Fprintf(w, "downloads:\t%.0f active\n", n)
-	}
+	e.rec("status", statusPairs(st)...)
+	emitEngineError(e, obj(st["engine"]))
 	return nil
 }
 
-// engineError renders status.engine.error ({code, message, logTail}).
+// statusPairs is GET /api/v1/status as record fields.
+func statusPairs(st map[string]any) []any {
+	eng := obj(st["engine"])
+	p := []any{"version", str(st, "version"), "uptime_s", numOrNil(st, "uptimeSec"),
+		"engine_id", str(eng, "id"), "engine_name", str(eng, "name"), "engine_kind", str(eng, "kind"), "engine_state", str(eng, "state"),
+		"engine_pid", numOrNil(eng, "pid"), "engine_port", numOrNil(eng, "port"), "serving_name", str(eng, "servingName"), "serving_kind", str(eng, "servingKind")}
+	if m := obj(st["model"]); m != nil {
+		p = append(p, "model_key", str(m, "key"), "model_name", str(m, "name"), "quant", str(m, "quant"), "ctx", numOrNil(m, "ctx"))
+		if v, ok := num(m, "loadElapsedMs"); ok && v > 0 {
+			p = append(p, "load_ms", v)
+		}
+	} else {
+		p = append(p, "last_model", str(st, "lastLoaded", "modelKey"), "last_engine", str(st, "lastLoaded", "engineId"))
+	}
+	if lg := obj(st["liveGeneration"]); lg != nil {
+		p = append(p, "gen_phase", str(lg, "phase"), "gen_pct", numOrNil(lg, "pct"), "gen_tok", numOrNil(lg, "outputTokens"))
+	}
+	if es := obj(st["engineStats"]); es != nil {
+		p = append(p, "requests", numOrNil(es, "requests"), "in_tokens", numOrNil(es, "inputTokens"), "out_tokens", numOrNil(es, "outputTokens"),
+			"avg_prompt_tps", numOrNil(es, "avgPromptTps"), "avg_gen_tps", numOrNil(es, "avgGenTps"), "active_requests", numOrNil(es, "activeRequests"))
+	}
+	if b := obj(st["bench"]); b != nil && (b["running"] == true || b["done"] == true) {
+		p = append(p, "bench_model", str(b, "modelKey"), "bench_step", str(b, "step"), "bench_best_tps", numOrNil(b, "bestTps"))
+	}
+	p = append(p, "pool_models", numOrNil(st, "poolModels"), "downloads_active", numOrNil(st, "downloads", "active"))
+	return p
+}
+
+// emitEngineError writes status.engine.error ({code, message, logTail}) as records.
+func emitEngineError(e *Env, eng map[string]any) {
+	er := obj(eng["error"])
+	if er == nil {
+		return
+	}
+	e.rec("engine_error", "code", str(er, "code"), "message", str(er, "message"))
+	for _, l := range list(er["logTail"]) {
+		e.rec("engine_error_log", "line", tail(fmt.Sprint(l)))
+	}
+}
+
+// engineError renders status.engine.error ({code, message, logTail}) for an error message.
 func engineError(eng map[string]any) string {
 	er := obj(eng["error"])
 	if er == nil {
 		return "no error reported"
 	}
 	msg := str(er, "code") + ": " + str(er, "message")
-	if tail := list(er["logTail"]); len(tail) > 0 {
-		var lines []string
-		for _, l := range tail {
-			lines = append(lines, fmt.Sprint(l))
-		}
-		msg += "\n  " + strings.Join(lines, "\n  ")
+	if lt := list(er["logTail"]); len(lt) > 0 {
+		msg += " (last log line: " + fmt.Sprint(lt[len(lt)-1]) + ")"
 	}
 	return msg
 }
 
-func fmtNum(m map[string]any, k string) string {
-	if v, ok := num(m, k); ok {
-		return fmt.Sprintf("%.1f", v)
-	}
-	return "-"
-}
-
-func mustJSON(v any) json.RawMessage {
-	raw, _ := json.Marshal(v)
-	return raw
-}
-
 const helpModels = `tdbg models [--all]
 
-GET /api/v1/models: the library as the app lists it. Columns: loaded (*), key, format, quant,
-size, context, last/live/bench t/s, whether the active engine can load it. --json for every field.`
+GET /api/v1/models: the library as the app lists it, one record per model:
+
+  model key=… name=… format=… quant=… size_bytes=… size=… native_ctx=… configured_ctx=… loaded=…
+        last_tps=… live_tps=… bench_tps=… loadable=… reason=… draft=… hidden=…
+
+--all includes the models the app hides.`
 
 func runModels(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("models", "models [--all]")
@@ -385,56 +340,44 @@ func runModels(ctx context.Context, e *Env, args []string) error {
 	if err := e.needKey(); err != nil {
 		return err
 	}
-	var raw []byte
-	if err := e.Client().Get(ctx, "/api/v1/models", &raw); err != nil {
-		return err
-	}
-	if e.JSON {
-		return e.printRaw(raw)
-	}
 	var ml struct {
 		Models []map[string]any `json:"models"`
 	}
-	json.Unmarshal(raw, &ml)
-	w := tabwriter.NewWriter(e.Out, 0, 4, 2, ' ', 0)
-	defer w.Flush()
-	fmt.Fprintln(w, " \tKEY\tNAME\tFORMAT\tQUANT\tSIZE\tCTX\tLAST t/s\tBENCH t/s\tLOADABLE")
+	if err := e.Client().Get(ctx, "/api/v1/models", &ml); err != nil {
+		return err
+	}
 	for _, m := range ml.Models {
-		if hidden, _ := m["hidden"].(bool); hidden && !*all {
+		hidden, _ := m["hidden"].(bool)
+		if hidden && !*all {
 			continue
 		}
-		loaded := " "
-		if l, _ := m["loaded"].(bool); l {
-			loaded = "*"
-		}
-		size := orDash(str(m, "sizeLabel"))
-		loadable := "yes"
+		loadable := true
 		if c, ok := m["compatibleWithActiveEngine"].(bool); ok && !c {
-			loadable = "no: " + str(m, "incompatibleReason")
+			loadable = false
 		}
+		draft := ""
 		if d := obj(m["draft"]); d != nil {
-			loadable = "draft model (" + str(d, "kind") + ")"
+			draft = str(d, "kind")
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", loaded, str(m, "key"), str(m, "name"), str(m, "format"), str(m, "quant"),
-			size, orDash(firstOf(str(m, "configuredCtx"), str(m, "nativeCtx"))), orDash(firstOf(str(m, "liveTps"), str(m, "lastTps"))), orDash(str(m, "benchTps")), loadable)
+		loaded, _ := m["loaded"].(bool)
+		e.rec("model", "key", str(m, "key"), "name", str(m, "name"), "format", str(m, "format"), "quant", str(m, "quant"),
+			"size_bytes", numOrNil(m, "sizeBytes"), "size", str(m, "sizeLabel"), "native_ctx", numOrNil(m, "nativeCtx"),
+			"configured_ctx", numOrNil(m, "configuredCtx"), "loaded", loaded, "last_tps", numOrNil(m, "lastTps"), "live_tps", numOrNil(m, "liveTps"),
+			"bench_tps", numOrNil(m, "benchTps"), "loadable", loadable, "reason", str(m, "incompatibleReason"), "draft", draft, "hidden", hidden)
 	}
 	return nil
 }
 
-func firstOf(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 const helpModel = `tdbg model <key> [--engine ID]
 
-GET /api/v1/models/:key?engine=: the model's resolved load profile (what a load uses), the saved
-settings (only the fields the user set), the automatic profile, and the memory fit. The engine is
-the active one unless --engine.`
+GET /api/v1/models/:key?engine=: the model and its load settings on an engine (the active one
+unless --engine). Load-profile fields use the k=v keys tdbg load and tdbg profile take.
+
+  model key=… engine=… <every other field, dotted>
+  profile source=saved engine=… <fields>      the user's own settings (a load sends these)
+  profile source=resolved engine=… <fields>   what a load uses
+  profile source=auto engine=… <fields>       the automatic settings
+  fit <fields>                                the memory fit`
 
 func activeEngineID(ctx context.Context, e *Env) (string, error) {
 	var el struct {
@@ -450,6 +393,17 @@ func modelDetail(ctx context.Context, e *Env, key, engine string) (map[string]an
 		path += "?engine=" + url.QueryEscape(engine)
 	}
 	return e.get(ctx, path)
+}
+
+// emitProfiles writes a model detail's saved, resolved and automatic profiles.
+func emitProfiles(e *Env, d map[string]any, engine string) {
+	for _, s := range []struct{ source, field string }{{"saved", "saved"}, {"resolved", "profile"}, {"auto", "autoProfile"}} {
+		p := obj(d[s.field])
+		if p == nil {
+			continue
+		}
+		e.rec("profile", append([]any{"source", s.source, "engine", engine}, flatten("", p)...)...)
+	}
 }
 
 func runModel(ctx context.Context, e *Env, args []string) error {
@@ -472,38 +426,30 @@ func runModel(ctx context.Context, e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if e.JSON {
-		return e.printJSON(d)
-	}
-	fmt.Fprintf(e.Out, "%s (%s, %s %s) on engine %s\n", str(d, "name"), str(d, "key"), str(d, "format"), str(d, "quant"), *engine)
-	for _, k := range []string{"path", "nativeCtx", "configuredCtx", "loaded", "lastTps", "benchTps", "vision", "reasoningEffort"} {
-		if v := str(d, k); v != "" {
-			fmt.Fprintf(e.Out, "  %-14s %s\n", k+":", v)
+	rest := map[string]any{}
+	for k, v := range d {
+		switch k {
+		case "key", "saved", "profile", "autoProfile", "vramFit":
+		default:
+			rest[k] = v
 		}
 	}
-	section := func(title string, v any) {
-		if v == nil {
-			return
-		}
-		fmt.Fprintf(e.Out, "%s:\n", title)
-		raw, _ := json.MarshalIndent(v, "  ", "  ")
-		fmt.Fprintf(e.Out, "  %s\n", raw)
+	e.rec("model", append([]any{"key", str(d, "key"), "engine", *engine}, flatten("", rest)...)...)
+	emitProfiles(e, d, *engine)
+	if f := obj(d["vramFit"]); f != nil {
+		e.rec("fit", flatten("", f)...)
 	}
-	section("saved (the user's own settings; a load sends these)", d["saved"])
-	section("profile (resolved: what a load uses)", d["profile"])
-	section("fit", d["vramFit"])
 	return nil
 }
 
-const helpLoad = `tdbg load <key> [k=v …] [--no-remember] [--dialog] [--timeout 15m]
+const helpLoad = `tdbg load <key> [k=v …] [--no-remember] [--dialog] [--timeout 15m] [--no-follow]
 
-Loads a model the way the app does, then follows the load live (engine state, elapsed time and
-the engine log's new lines) until it runs or fails.
+Loads a model the way the app does, then follows the load until it runs or fails.
 
   tdbg load <key>                       the chat screen's model picker: POST /api/v1/engine/start
                                         {modelKey}, the saved settings apply
   tdbg load <key> threads=4 ctx=8192    the model dialog's Load: its draft starts from the saved
-  tdbg load <key> inAppLlama.mode=gpu   settings, your k=v are applied on top, and with "Remember
+  tdbg load <key> inAppLlama.mode=gpu   settings, the k=v are applied on top, and with "Remember
                                         these settings" (on by default, as in the app) they are saved
                                         first (PUT /api/v1/models/:key/profile?engine=), then
                                         POST /api/v1/engine/start {modelKey, profileOverrides}
@@ -515,7 +461,14 @@ uBatchSize, flashAttn, kvTypeK, kvTypeV, ngl, parallel, speculative, draftModelP
 extraArgs (extraArgs+=--flag appends), and the in-app llama.cpp group: inAppLlama.mode
 (auto|cpu|hybrid|gpu), inAppLlama.gpuApi (auto|opencl|vulkan), inAppLlama.gpuLayers,
 inAppLlama.kvMemory (default|grow|full), inAppLlama.kvTypeK/kvTypeV (f16|q8_0|q4_0),
-inAppLlama.flashAttn (auto|on|off), inAppLlama.batchSize, inAppLlama.repack (true|false).`
+inAppLlama.flashAttn (auto|on|off), inAppLlama.batchSize, inAppLlama.repack (true|false).
+
+records:
+  ok action=profile_save model=… engine=… <the saved fields>     (dialog path, unless --no-remember)
+  ok action=load model=… body=<the request body>
+  load_state t=… state=… model=… phase=… pct=…                    on every change
+  engine_log line=…                                                the engine log's new lines
+  loaded model=… t_s=… load_ms=… engine_id=… engine_name=… engine_pid=…`
 
 func runLoad(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("load", "load <key> [k=v …]")
@@ -562,74 +515,70 @@ func runLoad(ctx context.Context, e *Env, args []string) error {
 			path := "/api/v1/models/" + url.PathEscape(key) + "/profile?engine=" + url.QueryEscape(slot)
 			if err := e.Client().Send(ctx, http.MethodPut, path, userSet, nil); err != nil {
 				// The dialog loads on either outcome (onSuccess: fireLoad, onError: fireLoad).
-				fmt.Fprintln(e.Err, "warning: saving the settings failed:", explain(e, err))
+				e.warn("saving the settings failed; loading anyway, as the app does", errorPairs(e, err)...)
 			} else {
-				fmt.Fprintf(e.Out, "saved settings for %s on engine %s: %s\n", key, slot, compact(mustJSON(userSet), 400))
+				e.ok("profile_save", append([]any{"model", key, "engine", slot}, flatten("", userSet)...)...)
 			}
 		}
 		body["profileOverrides"] = userSet
 	}
-	var startedFrom map[string]any
-	startedFrom, _ = e.get(ctx, "/api/v1/status")
 	if err := e.Client().Send(ctx, http.MethodPost, "/api/v1/engine/start", body, nil); err != nil {
 		return err
 	}
-	fmt.Fprintf(e.Out, "load accepted: %s\n", compact(mustJSON(body), 400))
+	e.ok("load", "model", key, "body", tail(mustJSON(body)))
 	if *noFollow {
 		return nil
 	}
-	return followLoad(ctx, e, key, *timeout, startedFrom)
+	return followLoad(ctx, e, key, *timeout)
+}
+
+func mustJSON(v any) string {
+	raw, _ := json.Marshal(v)
+	return string(raw)
 }
 
 // followLoad follows a load until the model runs, the engine fails, or the timeout passes.
-func followLoad(ctx context.Context, e *Env, key string, timeout time.Duration, before map[string]any) error {
-	// The engine log's new lines, interleaved with the state lines: one writer at a time, and the follower is gone
-	// before this returns.
-	var mu sync.Mutex
-	say := func(format string, a ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		fmt.Fprintf(e.Out, format, a...)
-	}
+func followLoad(ctx context.Context, e *Env, key string, timeout time.Duration) error {
+	// The engine log's new lines, interleaved with the state records; the follower is gone before this returns.
 	lctx, cancel := context.WithCancel(ctx)
 	logDone := make(chan struct{})
 	go func() {
 		defer close(logDone)
-		streamEngineLog(lctx, e, "", func(line string) { say("  log | %s\n", line) })
+		streamEngineLog(lctx, e, "", func(line string) { e.rec("engine_log", "line", tail(line)) })
 	}()
 	defer func() { cancel(); <-logDone }()
 	t0 := time.Now()
 	sawStarting := false
-	lastLine := ""
+	last := ""
 	for {
 		st, err := e.get(ctx, "/api/v1/status")
 		if err == nil {
 			eng := obj(st["engine"])
 			state := str(eng, "state")
 			mk := str(st, "model", "key")
-			line := fmt.Sprintf("%6.1fs engine %s, model %s", time.Since(t0).Seconds(), state, orDash(mk))
-			if lg := obj(st["liveGeneration"]); lg != nil {
-				line += fmt.Sprintf(", %s %s%%", str(lg, "phase"), str(lg, "pct"))
-			}
-			if line != lastLine {
-				say("%s\n", line)
-				lastLine = line
+			lg := obj(st["liveGeneration"])
+			if sig := state + "|" + mk + "|" + str(lg, "phase") + "|" + str(lg, "pct"); sig != last {
+				e.rec("load_state", "t", time.Since(t0), "state", state, "model", mk, "phase", str(lg, "phase"), "pct", numOrNil(lg, "pct"))
+				last = sig
 			}
 			if state == "starting" {
 				sawStarting = true
 			}
 			if state == "running" && mk == key {
-				say("loaded %s in %.1fs on engine %s (%s)", key, time.Since(t0).Seconds(), str(eng, "name"), str(eng, "id"))
-				if ms, ok := num(st, "model", "loadElapsedMs"); ok && ms > 0 {
-					say(", %.0f ms by the daemon's count", ms)
+				var loadMs any
+				if ms, _ := num(st, "model", "loadElapsedMs"); ms > 0 {
+					loadMs = ms
 				}
-				say("\n")
+				e.rec("loaded", "model", key, "t_s", time.Since(t0), "load_ms", loadMs, "engine_id", str(eng, "id"), "engine_name", str(eng, "name"),
+					"engine_pid", numOrNil(eng, "pid"))
 				return nil
 			}
 			if state == "error" {
+				emitEngineError(e, eng)
 				return fmt.Errorf("the load failed: %s", engineError(eng))
 			}
 			if sawStarting && state == "stopped" {
+				emitEngineError(e, eng)
 				return fmt.Errorf("the engine stopped without loading %s: %s", key, engineError(eng))
 			}
 		}
@@ -660,11 +609,15 @@ func runUnload(ctx context.Context, e *Env, args []string) error {
 	if err := e.Client().Send(ctx, http.MethodPost, "/api/v1/engine/stop", body, nil); err != nil {
 		return err
 	}
-	fmt.Fprintln(e.Out, "unload accepted")
+	e.ok("unload", "model", str(body, "modelKey"))
 	return nil
 }
 
 func runRestartEngine(ctx context.Context, e *Env, args []string) error {
+	fs := e.flags("restart-engine", "restart-engine")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
 	if err := e.needKey(); err != nil {
 		return err
 	}
@@ -673,7 +626,7 @@ func runRestartEngine(ctx context.Context, e *Env, args []string) error {
 	if err := e.Client().Send(ctx, http.MethodPost, "/api/v1/engine/restart", map[string]any{}, nil); err != nil {
 		return err
 	}
-	fmt.Fprintln(e.Out, "restart accepted")
+	e.ok("restart_engine", "model", key)
 	if key == "" {
 		return nil
 	}
@@ -682,15 +635,18 @@ func runRestartEngine(ctx context.Context, e *Env, args []string) error {
 		st, err := e.get(ctx, "/api/v1/status")
 		return err == nil && str(st, "engine", "state") != "running"
 	})
-	return followLoad(ctx, e, key, 15*time.Minute, before)
+	return followLoad(ctx, e, key, 15*time.Minute)
 }
 
 const helpProfile = `tdbg profile get|set|reset <key> [k=v …] [--engine ID]
 
-  get    the saved settings (only what the user set), the resolved profile and the automatic one
-  set    the model dialog's Save: the saved settings with your k=v on top, saved as the user's
-         (PUT /api/v1/models/:key/profile?engine=, userSetOnly) — the next load uses them
-  reset  POST /api/v1/models/:key/profile/reset?engine=: back to the automatic settings
+  get    profile source=saved|resolved|auto engine=… <fields>  (the saved settings are only what
+         the user set; resolved is what a load uses)
+  set    the model dialog's Save: the saved settings with the k=v on top, saved as the user's
+         (PUT /api/v1/models/:key/profile?engine=, userSetOnly); the next load uses them.
+         ok action=profile_save model=… engine=… <the saved fields>
+  reset  POST /api/v1/models/:key/profile/reset?engine=: back to the automatic settings.
+         ok action=profile_reset model=… engine=…
 Keys as in tdbg help load.`
 
 func runProfile(ctx context.Context, e *Env, args []string) error {
@@ -720,7 +676,8 @@ func runProfile(ctx context.Context, e *Env, args []string) error {
 		if err != nil {
 			return err
 		}
-		return e.printJSON(map[string]any{"engine": slot, "saved": d["saved"], "profile": d["profile"], "autoProfile": d["autoProfile"]})
+		emitProfiles(e, d, slot)
+		return nil
 	case "set":
 		d, err := modelDetail(ctx, e, key, *engine)
 		if err != nil {
@@ -734,17 +691,16 @@ func runProfile(ctx context.Context, e *Env, args []string) error {
 			return usagef("%v", err)
 		}
 		userSet["userSetOnly"] = true
-		var out json.RawMessage
-		if err := e.Client().Send(ctx, http.MethodPut, "/api/v1/models/"+url.PathEscape(key)+"/profile?engine="+url.QueryEscape(slot), userSet, &out); err != nil {
+		if err := e.Client().Send(ctx, http.MethodPut, "/api/v1/models/"+url.PathEscape(key)+"/profile?engine="+url.QueryEscape(slot), userSet, nil); err != nil {
 			return err
 		}
-		fmt.Fprintf(e.Out, "saved on engine %s:\n", slot)
-		return e.printRaw(out)
+		e.ok("profile_save", append([]any{"model", key, "engine", slot}, flatten("", userSet)...)...)
+		return nil
 	case "reset":
 		if err := e.Client().Send(ctx, http.MethodPost, "/api/v1/models/"+url.PathEscape(key)+"/profile/reset?engine="+url.QueryEscape(slot), map[string]any{}, nil); err != nil {
 			return err
 		}
-		fmt.Fprintf(e.Out, "reset %s on engine %s\n", key, slot)
+		e.ok("profile_reset", "model", key, "engine", slot)
 		return nil
 	}
 	return usagef("profile: unknown subcommand %q", sub)
@@ -752,11 +708,14 @@ func runProfile(ctx context.Context, e *Env, args []string) error {
 
 const helpSettings = `tdbg settings get [dotted.path] | set k=v …
 
-  get                         GET /api/v1/settings (everything)
-  get modelDefaults           one part of it
+  get                         GET /api/v1/settings, one record per value:
+                              setting path=modelDefaults.maxTokens value=512
+  get modelDefaults           the values under one path
   set modelDefaults.maxTokens=512 requestLog.captureBodies=true
                               PATCH /api/v1/settings with those fields, as the Settings screen
-                              saves only what changed`
+                              saves only what changed:
+                              ok action=settings_set, then setting path=… value=… per field,
+                              and rebind … when the daemon rebinds (host or port changed)`
 
 func runSettings(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("settings", "settings get [path] | set k=v …")
@@ -777,14 +736,16 @@ func runSettings(ctx context.Context, e *Env, args []string) error {
 		if err := e.Client().Get(ctx, "/api/v1/settings", &v); err != nil {
 			return err
 		}
+		prefix := ""
 		if len(pos) > 1 {
 			got, ok := kv.Get(v, pos[1])
 			if !ok {
 				return fmt.Errorf("no setting %q", pos[1])
 			}
-			v = got
+			v, prefix = got, pos[1]
 		}
-		return e.printJSON(v)
+		emitSettings(e, prefix, v)
+		return nil
 	case "set":
 		if len(pos) < 2 {
 			return usagef("usage: tdbg settings set k=v …")
@@ -797,21 +758,48 @@ func runSettings(ctx context.Context, e *Env, args []string) error {
 		if err := e.Client().Send(ctx, http.MethodPatch, "/api/v1/settings", patch, &out); err != nil {
 			return err
 		}
-		fmt.Fprintf(e.Out, "saved: %s\n", compact(mustJSON(patch), 400))
+		e.ok("settings_set")
+		emitSettings(e, "", patch)
 		if rb := obj(out["rebind"]); rb != nil {
-			fmt.Fprintf(e.Out, "rebind: %s\n", compact(mustJSON(rb), 200))
+			e.rec("rebind", flatten("", rb)...)
 		}
 		return nil
 	}
 	return usagef("settings: unknown subcommand %q", sub)
 }
 
+// emitSettings writes one setting record per leaf value under prefix.
+func emitSettings(e *Env, prefix string, v any) {
+	m, isObj := v.(map[string]any)
+	if !isObj {
+		e.rec("setting", "path", prefix, "value", leaf(v))
+		return
+	}
+	pairs := flatten(prefix, m)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		e.rec("setting", "path", pairs[i], "value", pairs[i+1])
+	}
+}
+
+// leaf is a scalar as a field value that is never left out.
+func leaf(v any) any {
+	switch t := v.(type) {
+	case nil:
+		return jsonNull{}
+	case string:
+		return str0(t)
+	}
+	return v
+}
+
 const helpEngines = `tdbg engines [use <id> [--stop]]
 
   (none)     GET /api/v1/engines: every engine (the in-app SDK rows llama.cpp-cpu and litert-lm,
-             the spawned llama-server-android builds), the active one marked *
+             the spawned llama-server-android builds):
+             engine id=… name=… kind=… version=… formats=… bin_path=… sdk_url=… active=…
   use <id>   POST /api/v1/engines/:id/activate: the engine the next load uses. The daemon refuses
-             while a model runs; --stop ejects it first (POST /api/v1/engine/stop)`
+             while a model runs; --stop ejects it first (POST /api/v1/engine/stop).
+             ok action=engine_use id=…`
 
 func runEngines(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("engines", "engines [use <id>]")
@@ -828,6 +816,7 @@ func runEngines(ctx context.Context, e *Env, args []string) error {
 			if err := e.Client().Send(ctx, http.MethodPost, "/api/v1/engine/stop", map[string]any{}, nil); err != nil {
 				return err
 			}
+			e.ok("unload")
 			android.WaitFor(ctx, 60*time.Second, 500*time.Millisecond, func() bool {
 				st, err := e.get(ctx, "/api/v1/status")
 				return err == nil && str(st, "engine", "state") == "stopped"
@@ -836,51 +825,50 @@ func runEngines(ctx context.Context, e *Env, args []string) error {
 		if err := e.Client().JSON(ctx, client.Request{Method: http.MethodPost, Path: "/api/v1/engines/" + url.PathEscape(pos[1]) + "/activate"}, nil); err != nil {
 			return err
 		}
-		fmt.Fprintln(e.Out, "active engine:", pos[1])
+		e.ok("engine_use", "id", pos[1])
 		return nil
 	}
-	var raw []byte
-	if err := e.Client().Get(ctx, "/api/v1/engines", &raw); err != nil {
-		return err
-	}
-	if e.JSON {
-		return e.printRaw(raw)
+	if len(pos) > 0 {
+		return usagef("usage: tdbg engines [use <id> [--stop]]")
 	}
 	var el struct {
 		Engines        []map[string]any `json:"engines"`
 		ActiveEngineID string           `json:"activeEngineId"`
 	}
-	json.Unmarshal(raw, &el)
-	w := tabwriter.NewWriter(e.Out, 0, 4, 2, ' ', 0)
-	defer w.Flush()
-	fmt.Fprintln(w, " \tID\tNAME\tKIND\tVERSION\tFORMATS\tWHERE")
+	if err := e.Client().Get(ctx, "/api/v1/engines", &el); err != nil {
+		return err
+	}
 	for _, en := range el.Engines {
-		mark := " "
-		if str(en, "id") == el.ActiveEngineID {
-			mark = "*"
-		}
-		where := str(en, "binPath")
-		if b := str(en, "baseUrl"); b != "" {
-			where = "in-app SDK " + b
-		}
 		var formats []string
 		for _, f := range list(en["formats"]) {
 			formats = append(formats, fmt.Sprint(f))
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", mark, str(en, "id"), str(en, "name"), str(en, "kind"), str(en, "version"), strings.Join(formats, ","), where)
+		e.rec("engine", "id", str(en, "id"), "name", str(en, "name"), "kind", str(en, "kind"), "version", str(en, "version"),
+			"formats", formats, "bin_path", str(en, "binPath"), "sdk_url", str(en, "baseUrl"), "active", str(en, "id") == el.ActiveEngineID)
 	}
 	return nil
 }
 
-const helpConv = `tdbg conv list [--q TEXT] | show <id> | rm <id> | export <id> [--debug]
+const helpConv = `tdbg conv list [--q TEXT] [--limit N] [--cursor C] | show <id> [--active] | rm <id> | export <id> [--debug]
 
-The app's conversations (the same list as its sidebar). export --debug is the app's debug export
-(every message with its stats and timeline).`
+The app's conversations (the same list as its sidebar).
+
+  list    conversation id=… updated=… model=… agent=… running=… title=…, then page count=… next_cursor=…
+  show    conversation id=… title=… model=… agent=… created=… updated=… preserve_thinking=… sampling=… system_prompt=…
+          message id=… role=… active=… parent=… created=… gen_tps=… prompt_tps=… gen_tokens=…
+                  prompt_tokens=… cached_tokens=… ttft_ms=… total_ms=… reasoning_chars=… content=…
+          (--active: only the messages on the shown branch, as the app shows them)
+  rm      ok action=conv_rm id=…
+  export  export id=… format=export|debug data=<the export JSON>   (--debug: the app's debug
+          export, every message with its stats and timeline)`
 
 func runConv(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("conv", "conv list|show|rm|export")
 	q := fs.String("q", "", "search text (list)")
+	limit := fs.Int("limit", 0, "page size (list)")
+	cursor := fs.String("cursor", "", "the next_cursor of the previous page (list)")
 	debug := fs.Bool("debug", false, "the debug export (export)")
+	active := fs.Bool("active", false, "only the shown branch's messages (show)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -900,56 +888,70 @@ func runConv(ctx context.Context, e *Env, args []string) error {
 	}
 	switch sub {
 	case "list":
-		path := "/api/v1/conversations"
+		qv := url.Values{}
 		if *q != "" {
-			path += "?q=" + url.QueryEscape(*q)
+			qv.Set("q", *q)
 		}
-		var raw []byte
-		if err := e.Client().Get(ctx, path, &raw); err != nil {
-			return err
+		if *limit > 0 {
+			qv.Set("limit", strconv.Itoa(*limit))
 		}
-		if e.JSON {
-			return e.printRaw(raw)
+		if *cursor != "" {
+			qv.Set("cursor", *cursor)
+		}
+		path := "/api/v1/conversations"
+		if len(qv) > 0 {
+			path += "?" + qv.Encode()
 		}
 		var page struct {
 			Conversations []map[string]any `json:"conversations"`
+			NextCursor    string           `json:"nextCursor"`
 		}
-		json.Unmarshal(raw, &page)
-		w := tabwriter.NewWriter(e.Out, 0, 4, 2, ' ', 0)
-		defer w.Flush()
-		fmt.Fprintln(w, "ID\tUPDATED\tMODEL\tAGENT\tRUNNING\tTITLE")
+		if err := e.Client().Get(ctx, path, &page); err != nil {
+			return err
+		}
 		for _, c := range page.Conversations {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", str(c, "id"), firstOf(str(c, "updatedAt"), str(c, "createdAt")), str(c, "modelKey"), str(c, "chatAgentId"), str(c, "running"), str(c, "title"))
+			running, _ := c["running"].(bool)
+			e.rec("conversation", "id", str(c, "id"), "updated", firstOf(str(c, "updatedAt"), str(c, "createdAt")), "model", str(c, "modelKey"),
+				"agent", str(c, "chatAgentId"), "running", running, "title", str(c, "title"))
 		}
+		e.rec("page", "count", len(page.Conversations), "next_cursor", page.NextCursor)
 		return nil
 	case "show":
 		id, err := need()
 		if err != nil {
 			return err
 		}
-		var raw []byte
-		if err := e.Client().Get(ctx, "/api/v1/conversations/"+url.PathEscape(id), &raw); err != nil {
+		var c map[string]any
+		if err := e.Client().Get(ctx, "/api/v1/conversations/"+url.PathEscape(id), &c); err != nil {
 			return err
 		}
-		if e.JSON {
-			return e.printRaw(raw)
+		var sampling any
+		if s := obj(c["sampling"]); s != nil {
+			sampling = s
 		}
-		var c map[string]any
-		json.Unmarshal(raw, &c)
-		fmt.Fprintf(e.Out, "%s  %q  model %s  agent %s  sampling %s\n", str(c, "id"), str(c, "title"), str(c, "modelKey"), str(c, "chatAgentId"), compact(mustJSON(c["sampling"]), 200))
-		if sp := str(c, "systemPrompt"); sp != "" {
-			fmt.Fprintf(e.Out, "system prompt: %s\n", compact(json.RawMessage(sp), 300))
-		}
+		e.rec("conversation", "id", str(c, "id"), "title", str(c, "title"), "model", str(c, "modelKey"), "agent", str(c, "chatAgentId"),
+			"created", str(c, "createdAt"), "updated", str(c, "updatedAt"), "preserve_thinking", c["preserveThinking"], "sampling", sampling,
+			"system_prompt", str(c, "systemPrompt"))
 		for _, mm := range list(c["messages"]) {
 			m := obj(mm)
-			if a, ok := m["isActive"].(bool); ok && !a {
+			isActive := true
+			if a, ok := m["isActive"].(bool); ok {
+				isActive = a
+			}
+			if *active && !isActive {
 				continue
 			}
-			fmt.Fprintf(e.Out, "\n[%s %s]\n%s\n", str(m, "role"), str(m, "id"), str(m, "content"))
-			if st := obj(m["stats"]); st != nil && st["genTokens"] != nil {
-				fmt.Fprintf(e.Out, "  stats: gen %s t/s (%s tok), prompt %s t/s (%s tok, cached %s), ttft %sms, total %sms\n",
-					fmtNum(st, "tps"), str(st, "genTokens"), fmtNum(st, "promptTps"), str(st, "promptTokens"), str(st, "cachedTokens"), str(st, "ttftMs"), str(st, "totalMs"))
+			pairs := []any{"id", str(m, "id"), "role", str(m, "role"), "active", isActive, "parent", str(m, "parentId"), "created", str(m, "createdAt")}
+			if st := obj(m["stats"]); st != nil {
+				pairs = append(pairs, "gen_tps", numOrNil(st, "tps"), "prompt_tps", numOrNil(st, "promptTps"), "gen_tokens", numOrNil(st, "genTokens"),
+					"prompt_tokens", numOrNil(st, "promptTokens"), "cached_tokens", numOrNil(st, "cachedTokens"), "ttft_ms", numOrNil(st, "ttftMs"),
+					"total_ms", numOrNil(st, "totalMs"))
 			}
+			if r := str(m, "reasoning"); r != "" {
+				pairs = append(pairs, "reasoning_chars", len([]rune(r)))
+			}
+			pairs = append(pairs, "content", str0(str(m, "content")))
+			e.rec("message", pairs...)
 		}
 		return nil
 	case "rm":
@@ -960,7 +962,7 @@ func runConv(ctx context.Context, e *Env, args []string) error {
 		if err := e.Client().JSON(ctx, client.Request{Method: http.MethodDelete, Path: "/api/v1/conversations/" + url.PathEscape(id)}, nil); err != nil {
 			return err
 		}
-		fmt.Fprintln(e.Out, "deleted", id)
+		e.ok("conv_rm", "id", id)
 		return nil
 	case "export":
 		id, err := need()
@@ -975,24 +977,36 @@ func runConv(ctx context.Context, e *Env, args []string) error {
 		if err := e.Client().Get(ctx, "/api/v1/conversations/"+url.PathEscape(id)+"/export?format="+format, &raw); err != nil {
 			return err
 		}
-		_, err = e.Out.Write(raw)
-		return err
+		e.rec("export", "id", id, "format", format, "data", payload(raw))
+		return nil
 	}
 	return usagef("conv: unknown subcommand %q", sub)
 }
 
-const helpDownloads = `tdbg downloads [list] | add <owner/repo> <file> | add --url URL | pause|resume|cancel|rm <id> [--watch]
+// payload is a body as a record's last field: compact JSON, or the text quoted.
+func payload(raw []byte) any {
+	var b bytes.Buffer
+	if json.Valid(raw) && json.Compact(&b, raw) == nil {
+		return tail(b.String())
+	}
+	return str0(string(raw))
+}
 
-  list               GET /api/v1/downloads
+const helpDownloads = `tdbg downloads [list] [--watch] | add <owner/repo> <file> | add --url URL | pause|resume|cancel|rm <id>
+
+  list               GET /api/v1/downloads, one record per download:
+                     download id=… status=… received=… total=… pct=… bps=… name=… repo=… url=… error=…
+  --watch            the download records (each with t=) every --interval, until none is queued or
+                     downloading
   add REPO FILE      POST /api/v1/downloads {repo, rfilename}, as the Discover screen queues a file
   add --url URL      POST /api/v1/downloads {url}
-  pause|resume|cancel <id>, rm <id>
-  --watch            follow the list every --interval`
+                     ok action=download_add data=<the daemon's answer>
+  pause|resume|cancel|rm <id>    ok action=download_<verb> id=…`
 
 func runDownloads(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("downloads", "downloads …")
 	rawURL := fs.String("url", "", "a direct URL (add)")
-	watch := fs.Bool("watch", false, "follow the list")
+	watch := fs.Bool("watch", false, "follow the list until nothing is queued or downloading")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -1007,35 +1021,31 @@ func runDownloads(ctx context.Context, e *Env, args []string) error {
 	switch sub {
 	case "list":
 		for {
-			var raw []byte
-			if err := e.Client().Get(ctx, "/api/v1/downloads", &raw); err != nil {
+			var dl struct {
+				Downloads []map[string]any `json:"downloads"`
+			}
+			if err := e.Client().Get(ctx, "/api/v1/downloads", &dl); err != nil {
 				return err
 			}
-			if e.JSON {
-				e.printRaw(raw)
-			} else {
-				var dl struct {
-					Downloads []map[string]any `json:"downloads"`
-				}
-				json.Unmarshal(raw, &dl)
-				if *watch && isTTY(e.Out) {
-					fmt.Fprint(e.Out, "\x1b[H\x1b[2J")
-				}
-				w := tabwriter.NewWriter(e.Out, 0, 4, 2, ' ', 0)
-				fmt.Fprintln(w, "ID\tSTATUS\tPROGRESS\tSPEED\tNAME")
-				for _, d := range dl.Downloads {
-					rec, _ := num(d, "received")
-					tot, _ := num(d, "total")
-					bps, _ := num(d, "bytesPerSec")
-					prog := fmt.Sprintf("%.0fM", rec/1e6)
-					if tot > 0 {
-						prog = fmt.Sprintf("%.0f/%.0fM %.1f%%", rec/1e6, tot/1e6, rec/tot*100)
-					}
-					fmt.Fprintf(w, "%s\t%s\t%s\t%.1f MB/s\t%s\n", str(d, "id"), str(d, "status"), prog, bps/1e6, firstOf(str(d, "name"), str(d, "rfilename"), str(d, "url")))
-				}
-				w.Flush()
+			var t any
+			if *watch {
+				t = clock(time.Now())
 			}
-			if !*watch {
+			busy := false
+			for _, d := range dl.Downloads {
+				rec, _ := num(d, "received")
+				tot, _ := num(d, "total")
+				var pct any
+				if tot > 0 {
+					pct = rec / tot * 100
+				}
+				status := str(d, "status")
+				busy = busy || status == "queued" || status == "downloading"
+				e.rec("download", "t", t, "id", str(d, "id"), "status", status, "received", rec, "total", numOrNil(d, "total"), "pct", pct,
+					"bps", numOrNil(d, "bytesPerSec"), "name", firstOf(str(d, "name"), str(d, "rfilename")), "repo", str(d, "repo"), "url", str(d, "url"),
+					"error", str(d, "error"))
+			}
+			if !*watch || !busy {
 				return nil
 			}
 			select {
@@ -1058,7 +1068,8 @@ func runDownloads(ctx context.Context, e *Env, args []string) error {
 		if err := e.Client().Send(ctx, http.MethodPost, "/api/v1/downloads", body, &out); err != nil {
 			return err
 		}
-		return e.printRaw(out)
+		e.ok("download_add", "data", payload(out))
+		return nil
 	case "pause", "resume", "cancel", "rm":
 		if len(pos) < 2 {
 			return usagef("usage: tdbg downloads %s <id>", sub)
@@ -1074,15 +1085,22 @@ func runDownloads(ctx context.Context, e *Env, args []string) error {
 		if err := e.Client().JSON(ctx, client.Request{Method: method, Path: path, JSON: body}, nil); err != nil {
 			return err
 		}
-		fmt.Fprintln(e.Out, sub, pos[1], "ok")
+		e.ok("download_"+sub, "id", pos[1])
 		return nil
 	}
 	return usagef("downloads: unknown subcommand %q", sub)
 }
 
+const helpHW = `tdbg hw [--watch] [--count N]
+
+The daemon's hardware view: sysinfo <fields> (GET /api/v1/sysinfo) and hwstats <fields>
+(GET /api/v1/hwstats). --watch: an hwstats record (with t=) every --interval; --count stops
+after N.`
+
 func runHW(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("hw", "hw [--watch]")
 	watch := fs.Bool("watch", false, "poll every --interval")
+	count := fs.Int("count", 0, "stop after N records (--watch)")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -1090,32 +1108,40 @@ func runHW(ctx context.Context, e *Env, args []string) error {
 		return err
 	}
 	if !*watch {
-		var sys, hw json.RawMessage
-		if err := e.Client().Get(ctx, "/api/v1/sysinfo", &sys); err != nil {
+		sys, err := e.get(ctx, "/api/v1/sysinfo")
+		if err != nil {
 			return err
 		}
-		if err := e.Client().Get(ctx, "/api/v1/hwstats", &hw); err != nil {
+		hw, err := e.get(ctx, "/api/v1/hwstats")
+		if err != nil {
 			return err
 		}
-		return e.printJSON(map[string]any{"sysinfo": sys, "hwstats": hw})
+		e.rec("sysinfo", flatten("", sys)...)
+		e.rec("hwstats", flatten("", hw)...)
+		return nil
 	}
-	for {
-		var hw map[string]any
-		if err := e.Client().Get(ctx, "/api/v1/hwstats", &hw); err == nil {
-			if e.JSON {
-				json.NewEncoder(e.Out).Encode(hw)
-			} else {
-				fmt.Fprintf(e.Out, "%s cpu %s%%  ram %s/%s MB  gpus %s\n", time.Now().Format("15:04:05.0"), fmtNum(hw, "cpuPct"),
-					str(hw, "ram", "usedMb"), str(hw, "ram", "totalMb"), compact(mustJSON(hw["gpus"]), 200))
+	for n := 0; *count == 0 || n < *count; n++ {
+		if n > 0 {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(e.Interval):
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(e.Interval):
+		hw, err := e.get(ctx, "/api/v1/hwstats")
+		if err != nil {
+			e.warn("hwstats failed", errorPairs(e, err)...)
+			continue
 		}
+		e.rec("hwstats", append([]any{"t", clock(time.Now())}, flatten("", hw)...)...)
 	}
+	return nil
 }
+
+const helpEvents = `tdbg events
+
+GET /api/v1/events, the daemon's invalidation stream (what makes the app's screens refresh):
+event t=… event=… id=… data=<payload>, until interrupted. -v adds comment records (keep-alives).`
 
 func runEvents(ctx context.Context, e *Env, args []string) error {
 	fs := e.flags("events", "events")
@@ -1126,10 +1152,10 @@ func runEvents(ctx context.Context, e *Env, args []string) error {
 		return err
 	}
 	return streamSSE(ctx, e, "/api/v1/events", "", func(m client.SSEMessage) {
-		fmt.Fprintf(e.Out, "%s %s %s\n", time.Now().Format("15:04:05.000"), orDash(m.Event), m.Data)
+		e.rec("event", "t", clock(time.Now()), "event", m.Event, "id", m.ID, "data", payload([]byte(m.Data)))
 	}, func(c string) {
 		if e.Verbose {
-			fmt.Fprintf(e.Out, "%s :%s\n", time.Now().Format("15:04:05.000"), c)
+			e.rec("comment", "t", clock(time.Now()), "text", c)
 		}
 	})
 }
@@ -1171,7 +1197,7 @@ func streamSSE(ctx context.Context, e *Env, path, lastID string, onMsg func(clie
 			if ctx.Err() != nil {
 				return nil
 			}
-			fmt.Fprintf(e.Err, "[%s: %v; retrying in %s]\n", path, err, delay)
+			e.warn("stream failed; retrying", "path", path, "error", err.Error(), "retry_s", delay)
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -1190,7 +1216,12 @@ func streamSSE(ctx context.Context, e *Env, path, lastID string, onMsg func(clie
 const helpAPI = `tdbg api <METHOD> <PATH> [-d JSON|@file|-] [--header K:V]
 
 Any daemon route, with the key: the whole API the app uses (turbollm/src/api, gateway /v1/*).
-A text/event-stream answer is streamed as it arrives.
+
+  response method=… path=… status=… content_type=… ms=… body=<JSON, or the text quoted>
+  header name=… value=…                       with -v, one per response header
+  sse t=… event=… id=… data=<payload>         a text/event-stream answer: one per event as it
+                                              arrives, after a response record without body
+The exit status is 1 when the status is 400 or more.
 
   tdbg api GET /api/v1/status
   tdbg api PATCH /api/v1/settings -d '{"modelDefaults":{"maxTokens":512}}'
@@ -1235,17 +1266,30 @@ func runAPI(ctx context.Context, e *Env, args []string) error {
 			req.Headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
+	start := time.Now()
 	resp, err := e.Client().Do(ctx, req)
 	if err != nil {
 		var ae *client.APIError
 		if errors.As(err, &ae) {
-			fmt.Fprintf(e.Err, "HTTP %d\n", ae.Status)
-			e.printRaw([]byte(ae.Body))
-			return errors.New("request failed")
+			e.rec("response", "method", method, "path", path, "status", ae.Status, "ms", time.Since(start).Milliseconds(), "body", payload([]byte(ae.Body)))
+			return exitError(1)
 		}
 		return err
 	}
 	defer resp.Body.Close()
+	ctype := resp.Header.Get("Content-Type")
+	sse := strings.HasPrefix(ctype, "text/event-stream")
+	var raw []byte
+	if !sse {
+		if raw, err = io.ReadAll(resp.Body); err != nil {
+			return err
+		}
+	}
+	pairs := []any{"method", method, "path", path, "status", resp.StatusCode, "content_type", ctype, "ms", time.Since(start).Milliseconds()}
+	if !sse {
+		pairs = append(pairs, "body", payload(raw))
+	}
+	e.rec("response", pairs...)
 	if e.Verbose {
 		keys := make([]string, 0, len(resp.Header))
 		for k := range resp.Header {
@@ -1253,46 +1297,34 @@ func runAPI(ctx context.Context, e *Env, args []string) error {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			fmt.Fprintf(e.Err, "%s: %s\n", k, strings.Join(resp.Header[k], ","))
+			e.rec("header", "name", k, "value", strings.Join(resp.Header[k], ","))
 		}
 	}
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		start := time.Now()
-		r := client.NewSSEReader(resp.Body)
-		r.OnComment = func(c string) {
-			if e.Verbose {
-				fmt.Fprintf(e.Out, "%8.3fs :%s\n", time.Since(start).Seconds(), c)
-			}
-		}
-		for {
-			m, err := r.Next()
-			if err != nil {
-				return nil
-			}
-			if e.JSON {
-				json.NewEncoder(e.Out).Encode(map[string]any{"t": time.Since(start).Seconds(), "event": m.Event, "id": m.ID, "data": json.RawMessage(validOr(m.Data))})
-			} else {
-				fmt.Fprintf(e.Out, "%8.3fs event=%s id=%s %s\n", time.Since(start).Seconds(), orDash(m.Event), orDash(m.ID), m.Data)
-			}
+	if !sse {
+		return nil
+	}
+	r := client.NewSSEReader(resp.Body)
+	r.OnComment = func(c string) {
+		if e.Verbose {
+			e.rec("comment", "t", time.Since(start), "text", c)
 		}
 	}
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
+	for {
+		m, err := r.Next()
+		if err != nil {
+			return nil
+		}
+		e.rec("sse", "t", time.Since(start), "event", m.Event, "id", m.ID, "data", payload([]byte(m.Data)))
 	}
-	if strings.Contains(resp.Header.Get("Content-Type"), "json") {
-		return e.printRaw(raw)
-	}
-	_, err = e.Out.Write(raw)
-	return err
 }
 
-func validOr(s string) string {
-	if json.Valid([]byte(s)) {
-		return s
+func firstOf(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
 	}
-	b, _ := json.Marshal(s)
-	return string(b)
+	return ""
 }
 
 // readLines reads r line by line.

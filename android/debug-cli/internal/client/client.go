@@ -20,7 +20,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -34,12 +33,13 @@ type Client struct {
 	Base      string // http://127.0.0.1:7000
 	Key       string
 	UserAgent string
-	// Verbose logs one line per request (method, path, status, time) to Trace; TraceBodies adds the bodies.
+	// Verbose traces every request (method, path, status, time) through Trace; TraceBodies adds headers and bodies.
 	Verbose     bool
 	TraceBodies bool
-	Trace       io.Writer
-	HTTP        *http.Client
-	seq         atomic.Int64
+	// Trace receives the trace records: http_request, http_response, http_error, http_body (kind, then key/value pairs).
+	Trace func(kind string, pairs ...any)
+	HTTP  *http.Client
+	seq   atomic.Int64
 }
 
 // New returns a client for the daemon at base.
@@ -56,7 +56,7 @@ func New(base, key, version string) *Client {
 		Base:      strings.TrimRight(base, "/"),
 		Key:       key,
 		UserAgent: "tdbg/" + version,
-		Trace:     os.Stderr,
+		Trace:     func(string, ...any) {},
 		HTTP:      &http.Client{Transport: tr},
 	}
 }
@@ -169,35 +169,40 @@ func (c *Client) Do(ctx context.Context, r Request) (*http.Response, error) {
 	n := c.seq.Add(1)
 	start := time.Now()
 	if c.Verbose || c.TraceBodies {
-		fmt.Fprintf(c.Trace, "→ #%d %s %s\n", n, r.Method, r.Path)
+		pairs := []any{"n", n, "method", r.Method, "path", r.Path}
 		if c.TraceBodies {
+			h := map[string]string{}
 			for k, v := range req.Header {
 				val := strings.Join(v, ",")
 				if strings.EqualFold(k, AuthHeader) || strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "X-Api-Key") {
 					val = redact(val)
 				}
-				fmt.Fprintf(c.Trace, "  %s: %s\n", k, val)
+				h[k] = val
 			}
+			raw, _ := json.Marshal(h)
+			pairs = append(pairs, "headers", json.RawMessage(raw))
 			if len(sent) > 0 {
-				fmt.Fprintf(c.Trace, "  body: %s\n", truncate(string(sent), 4000))
+				pairs = append(pairs, "body", truncate(string(sent), 4000))
 			}
 		}
+		c.Trace("http_request", pairs...)
 	}
 	resp, err := c.HTTP.Do(req)
+	ms := func() int64 { return time.Since(start).Milliseconds() }
 	if err != nil {
 		if c.Verbose || c.TraceBodies {
-			fmt.Fprintf(c.Trace, "← #%d error after %s: %v\n", n, time.Since(start).Round(time.Millisecond), err)
+			c.Trace("http_error", "n", n, "ms", ms(), "error", err.Error())
 		}
 		return nil, err
 	}
 	if c.Verbose || c.TraceBodies {
-		fmt.Fprintf(c.Trace, "← #%d %d %s in %s\n", n, resp.StatusCode, resp.Header.Get("Content-Type"), time.Since(start).Round(time.Millisecond))
+		c.Trace("http_response", "n", n, "status", resp.StatusCode, "content_type", resp.Header.Get("Content-Type"), "ms", ms())
 	}
 	if resp.StatusCode >= 400 {
 		defer resp.Body.Close()
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		if c.TraceBodies {
-			fmt.Fprintf(c.Trace, "  body: %s\n", truncate(string(raw), 4000))
+			c.Trace("http_body", "n", n, "body", truncate(string(raw), 4000))
 		}
 		return nil, parseError(resp.StatusCode, raw)
 	}
@@ -236,7 +241,7 @@ func (c *Client) JSON(ctx context.Context, r Request, out any) error {
 		return err
 	}
 	if c.TraceBodies {
-		fmt.Fprintf(c.Trace, "  body: %s\n", truncate(string(raw), 4000))
+		c.Trace("http_body", "path", r.Path, "body", truncate(string(raw), 4000))
 	}
 	if resp.StatusCode == http.StatusNoContent || out == nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil

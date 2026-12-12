@@ -1,7 +1,7 @@
 {
   "repo": "mohitsoni48/TurboLLM-Android-Llama",
-  "commit": "be51313fd97abf088805d267d345424a03095a9b",
-  "sha256": "bda5adcc4e972bf577a49cc647f1fce97d35dd3fc26f30edd646d54d3c91583e",
+  "commit": "0560d869342ad5a0ca8a0a02fdea60dc080808f3",
+  "sha256": "1cc04141e050ee4bcfe96e4119b03859055cf4d1e403e177beacf6fb0102ed9e",
   "patches": [
     "common-params-parse-or-throw.patch",
     "opencl-adreno-no-eager-scratch.patch",

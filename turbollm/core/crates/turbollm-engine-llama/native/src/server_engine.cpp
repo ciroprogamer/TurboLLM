@@ -232,11 +232,17 @@ void apply_placement(common_params & params, const placement & place, int32_t gp
     if (place.mode == run_mode::cpu) {
         devices = { nullptr };
     }
-    const int32_t layers = place.mode == run_mode::gpu ? (gpu_layers < 0 ? -1 : gpu_layers) : 0;
+    // -2 is llama's "all": its -1 is "auto", which lets --fit move layers back to the CPU when the device reports
+    // little free memory, as a phone's GPU always does (its memory is the RAM the CPU would use instead)
+    const int32_t layers = place.mode == run_mode::gpu ? (gpu_layers < 0 ? -2 : gpu_layers) : 0;
 
     params.devices       = devices;
     params.n_gpu_layers  = layers;
     params.no_op_offload = place.mode != run_mode::hybrid;
+
+    // with the layers placed here, --fit can only size a context left at 0; for any other it would load the model's
+    // metadata once more to measure it, then keep both
+    params.fit_params = params.n_ctx == 0;
 
     auto & draft        = params.speculative.draft;
     draft.devices       = devices;

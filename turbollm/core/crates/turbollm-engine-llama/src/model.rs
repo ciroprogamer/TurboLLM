@@ -21,9 +21,6 @@ use crate::{LlamaLog, SharedCalls, reply};
 
 /// The context a load without a size gets at most (`LlamaCppEngine.kt:32`).
 pub(crate) const DEFAULT_CONTEXT_SIZE: u32 = 4096;
-/// Tokens a draft proposes per step when the load names none: measured faster than llama.cpp's
-/// larger default for DFlash drafts on a CPU.
-pub(crate) const DEFAULT_DRAFT_MAX: u32 = 4;
 /// llama.cpp's logical batch (`common.h`, `n_batch`): a larger prompt batch raises it too.
 const LLAMA_DEFAULT_BATCH: u32 = 2048;
 /// llama.cpp's own log for the open server, beside the core's cache, rewritten by each load.
@@ -144,9 +141,12 @@ pub(crate) fn launch_args(spec: &LoadSpec) -> Result<Vec<String>, EngineError> {
             .to_str()
             .ok_or_else(|| load_failed(format!("{} is not a UTF-8 path", draft.display())))?
             .to_owned();
-        let draft_max = llama.draft_max.unwrap_or(DEFAULT_DRAFT_MAX);
         args.extend(["-md".to_owned(), draft]);
-        args.extend(["--spec-draft-n-max".to_owned(), draft_max.to_string()]);
+        // without a size llama.cpp's own default applies (3 tokens a step): the verify batch is the draft plus one, and
+        // a GPU's few-token kernels take 4 tokens a pass, so 4 drafted tokens cost a second pass
+        if let Some(draft_max) = llama.draft_max {
+            args.extend(["--spec-draft-n-max".to_owned(), draft_max.to_string()]);
+        }
     }
     args.extend(llama.args.iter().cloned());
     Ok(args)
@@ -345,8 +345,6 @@ mod tests {
                 "--no-repack",
                 "-md",
                 "/models/draft.gguf",
-                "--spec-draft-n-max",
-                "4",
                 "--spec-draft-n-max",
                 "6",
             ]

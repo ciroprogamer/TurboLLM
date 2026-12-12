@@ -51,7 +51,7 @@ data class LlamaSettings(
      * batch (speculative decoding). A file that is not such a draft is left unused, with a note in [LoadedModel.notes].
      */
     val draftModel: String? = null,
-    /** The most tokens the draft proposes per step, never more than its block; null is 4. */
+    /** The most tokens the draft proposes per step, never more than its block; null is llama.cpp's default (3). */
     val draftMax: Int? = null,
     /**
      * llama-server's own options, as on its command line (`["--mmproj", "/path/mmproj.gguf", "--jinja", "-np", "2"]`):

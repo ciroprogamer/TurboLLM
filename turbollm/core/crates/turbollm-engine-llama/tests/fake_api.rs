@@ -169,7 +169,7 @@ fn the_llama_settings_become_options_and_a_placement_and_the_callers_own_options
 }
 
 #[test]
-fn a_draft_without_a_size_proposes_four_tokens_a_step() {
+fn a_draft_without_a_size_leaves_the_size_to_llama_cpp() {
     let fake = FakeLlama::new();
     let mut load = default_spec(tiny());
     load.llama.draft_model = Some("/d.gguf".into());
@@ -178,7 +178,7 @@ fn a_draft_without_a_size_proposes_four_tokens_a_step() {
 
     assert_eq!(
         fake.last_open().args,
-        strings(&["-c", "4096", "-md", "/d.gguf", "--spec-draft-n-max", "4"])
+        strings(&["-c", "4096", "-md", "/d.gguf"])
     );
 }
 

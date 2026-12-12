@@ -1332,16 +1332,24 @@ const SET_BY_THE_IN_APP_LOAD: ReadonlySet<string> = new Set([
 ])
 
 /** The speculative-decoding flags of a profile's launch, each with its one value: a DFlash draft is the in-app group's
- *  (sdkDraft: its own tokens per step, 4 by default, where the llama-server profile's 16 is slower on a phone). */
+ *  (sdkDraft: its own tokens per step, llama.cpp's default when the profile sets none). */
 const SPECULATIVE_FLAGS: ReadonlySet<string> = new Set([
   '--spec-type', '--model-draft', '--spec-draft-model', '--mtp-head',
   '--draft-max', '--spec-draft-n-max', '--draft-min', '--spec-draft-n-min',
 ])
 
+/** The draft window's flags, which profileToArgs fills with 16 / 1 when the profile sets no window. The in-app engine
+ *  gets them only when the profile sets them: llama.cpp's own defaults (3 / 0) suit a phone, where every step verifies
+ *  the draft plus one token in a batch, and a GPU's few-token kernels take 4 tokens a pass (16 costs five passes). */
+const DRAFT_MAX_FLAGS: ReadonlySet<string> = new Set(['--draft-max', '--spec-draft-n-max'])
+const DRAFT_MIN_FLAGS: ReadonlySet<string> = new Set(['--draft-min', '--spec-draft-n-min'])
+const isCount = (n: unknown, least: number): boolean => typeof n === 'number' && Number.isInteger(n) && n >= least
+
 /** The llama-server flags of an in-app llama.cpp load: what profileToArgs made for this engine (its flags and value
  *  lists come from the engine's own --help, so they fit the llama.cpp the app ships), less what the load sets another
  *  way (SET_BY_THE_IN_APP_LOAD; an automatic thread count, which is left to llama.cpp as a llama-server run without -t
- *  would; a DFlash draft's flags), then the user's own extra arguments, as typed. */
+ *  would; a DFlash draft's flags; a draft window the profile does not set), then the user's own extra arguments, as
+ *  typed. */
 export function sdkLlamaArgs(opts: StartOpts): string[] {
   const profile = opts.profile
   const own = profile?.extraArgs ?? []
@@ -1351,7 +1359,9 @@ export function sdkLlamaArgs(opts: StartOpts): string[] {
   const dropped = (flag: string): boolean =>
     SET_BY_THE_IN_APP_LOAD.has(flag) ||
     (flag === '--threads' && !((profile?.threads ?? 0) > 0)) ||
-    (profile?.speculative === 'dflash' && SPECULATIVE_FLAGS.has(flag))
+    (profile?.speculative === 'dflash' && SPECULATIVE_FLAGS.has(flag)) ||
+    (DRAFT_MAX_FLAGS.has(flag) && !isCount(profile?.draftMax, 1)) ||
+    (DRAFT_MIN_FLAGS.has(flag) && !isCount(profile?.draftMin, 0))
   const kept: string[] = []
   for (let i = 0; i < built.length; i++) {
     if (dropped(built[i])) {
@@ -1363,8 +1373,8 @@ export function sdkLlamaArgs(opts: StartOpts): string[] {
   return ownAtEnd ? [...kept, ...own] : kept
 }
 
-/** The in-app engine runs DFlash-family drafts only. The profile's draft window sets the tokens per step (the engine's
- *  default is 4, and it never goes past the draft's block). */
+/** A DFlash-family draft goes to the in-app engine as typed fields. The profile's draft window sets the tokens per step
+ *  (without one, llama.cpp's default; never past the draft's block). */
 function sdkDraft(profile: LoadProfile): Pick<SdkLlamaSettings, 'draftModel' | 'draftMax'> {
   if (profile.speculative !== 'dflash' || !profile.draftModelPath) return {}
   const max = profile.draftMax

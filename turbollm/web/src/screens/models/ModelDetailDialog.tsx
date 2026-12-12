@@ -1090,18 +1090,18 @@ export function ModelDetailDialog({
                   {spec === 'dflash' && isSdkLlama && (
                     <Row
                       label="Draft tokens"
-                      hint="Tokens the draft proposes per step, up to its block size. The model checks them all in one batch, so more is not always faster. Default 4."
+                      hint="Tokens the draft proposes per step, up to its block size. The model checks them all in one batch, so more is not always faster. Default 3."
                     >
-                      <DefaultableNumberInput value={draft.draftMax} placeholder="4" min={1} max={16} onChange={(v) => set('draftMax', v)} />
+                      <DefaultableNumberInput value={draft.draftMax} placeholder="3" min={1} max={16} onChange={(v) => set('draftMax', v)} />
                     </Row>
                   )}
                   {spec !== 'off' && !(spec === 'dflash' && isSdkLlama) && (
                     <>
-                      <Row label="Max drafts" hint="Tokens the draft head proposes per step before verification (--draft-max). Default 16.">
-                        <DefaultableNumberInput value={draft.draftMax} placeholder="16" min={1} max={64} onChange={(v) => set('draftMax', v)} />
+                      <Row label="Max drafts" hint={`Tokens the draft head proposes per step before verification (--draft-max). Default ${isSdkLlama ? 3 : 16}.`}>
+                        <DefaultableNumberInput value={draft.draftMax} placeholder={isSdkLlama ? '3' : '16'} min={1} max={64} onChange={(v) => set('draftMax', v)} />
                       </Row>
-                      <Row label="Min drafts" hint="Minimum tokens drafted per step before the main model verifies (--draft-min). Default 1.">
-                        <DefaultableNumberInput value={draft.draftMin} placeholder="1" min={0} max={8} onChange={(v) => set('draftMin', v)} />
+                      <Row label="Min drafts" hint={`Minimum tokens drafted per step before the main model verifies (--draft-min). Default ${isSdkLlama ? 0 : 1}.`}>
+                        <DefaultableNumberInput value={draft.draftMin} placeholder={isSdkLlama ? '0' : '1'} min={0} max={8} onChange={(v) => set('draftMin', v)} />
                       </Row>
                     </>
                   )}

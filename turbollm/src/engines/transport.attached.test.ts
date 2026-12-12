@@ -270,8 +270,15 @@ test('an automatic thread count is left to llama.cpp, and a chosen one is sent',
 test('a DFlash draft goes by the typed draft fields; every other draft mode goes as its llama-server flags', () => {
   const dflash = ['--spec-type', 'draft-dflash', '--spec-draft-model', '/m/d.gguf', '--spec-draft-n-max', '16', '--jinja']
   assert.deepEqual(sdkLlamaArgs({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ speculative: 'dflash', draftModelPath: '/m/d.gguf', extraArgs: [] }), extraArgs: dflash }), ['--jinja'])
-  const draft = ['--spec-type', 'draft-simple', '--model-draft', '/m/small.gguf', '--draft-max', '16', '--draft-min', '1']
-  assert.deepEqual(sdkLlamaArgs({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ speculative: 'draft', draftModelPath: '/m/small.gguf', extraArgs: [] }), extraArgs: draft }), draft)
+  const draft = ['--spec-type', 'draft-simple', '--model-draft', '/m/small.gguf', '--draft-max', '6', '--draft-min', '1']
+  assert.deepEqual(sdkLlamaArgs({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ speculative: 'draft', draftModelPath: '/m/small.gguf', draftMax: 6, draftMin: 1, extraArgs: [] }), extraArgs: draft }), draft)
+})
+
+test("a draft window the profile does not set is left to llama.cpp, not profileToArgs's 16 / 1", () => {
+  const mtp = ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '16', '--spec-draft-n-min', '1', '--jinja']
+  assert.deepEqual(sdkLlamaArgs({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ speculative: 'nextn', extraArgs: [] }), extraArgs: mtp }), ['--spec-type', 'draft-mtp', '--jinja'])
+  const own = ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '2', '--spec-draft-n-min', '1', '--jinja']
+  assert.deepEqual(sdkLlamaArgs({ ...sdkRowOpts(SDK_LLAMA_ROW), profile: llamaProfile({ speculative: 'nextn', draftMax: 2, extraArgs: [] }), extraArgs: own }), ['--spec-type', 'draft-mtp', '--spec-draft-n-max', '2', '--jinja'])
 })
 
 test("the user's own extra arguments reach the in-app engine as typed, even one its settings would otherwise set", () => {
